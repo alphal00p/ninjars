@@ -3,7 +3,10 @@
 //! All numerical data can carry Symbolica precision and derivative domains.
 //! Numerator preparation, graph import, and model algebra live in separate crates.
 
-#![forbid(unsafe_code)]
+// `unsafe` is denied everywhere but in `fast::simd`, whose run-time
+// dispatched `#[target_feature]` entries need it (each call is made after
+// detecting its features).
+#![deny(unsafe_code)]
 
 mod amplitude;
 mod batch;

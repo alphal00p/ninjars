@@ -171,6 +171,9 @@ impl<N: FastNumerator + ?Sized> FastNumerator for AtDeclaredRank<'_, N> {
         self.0
             .t2_expansion_x2(cut, lanes, a0, a1, e3, e4, param, out)
     }
+    fn shares_kinematics(&self) -> bool {
+        self.0.shares_kinematics()
+    }
 }
 
 /// Lane-major inputs of one part of a split batch.
@@ -548,5 +551,8 @@ impl FastNumerator for LaneMap<'_> {
     ) -> Result<()> {
         let (inner, lanes) = self.split(lanes);
         inner.t2_expansion_x2(cut, lanes, a0, a1, e3, e4, param, out)
+    }
+    fn shares_kinematics(&self) -> bool {
+        self.inner.shares_kinematics()
     }
 }

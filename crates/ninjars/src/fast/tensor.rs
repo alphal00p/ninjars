@@ -23,8 +23,12 @@
 
 use super::complex::{C64, CMom};
 use super::numerator::{FastNumerator, t2_len, t2_len_le3, t3_len};
+use super::simd::JetScalar;
 use super::tensor_jets::{self as jets, Jet, JetX2};
-use super::tensor_layout::{block_offset, mu_block_offset, ncoeff, ncoeff_homogeneous, ncoeff_mu};
+use super::tensor_layout::{
+    block_offset, checked_ncoeff, mu_block_offset, ncoeff, ncoeff_homogeneous, ncoeff_mu,
+};
+use super::tensor_simd::{Coefficients, TensorAccel, jet_rows, scalar_rows};
 use crate::{Error, Result};
 
 /// Batched Ninja/MadLoop tensor numerator with per-lane coefficients.
@@ -41,6 +45,10 @@ pub struct TensorNumerator {
     spare: Vec<C64>,
     /// The declared shape while lowered.
     declared: Option<Declared>,
+    /// Lane-vector evaluation of many rows (`tensor_simd.rs`).
+    accel: TensorAccel,
+    /// [`Self::set_shared_kinematics`].
+    shared: bool,
 }
 
 /// Shape of a [`TensorNumerator`] or [`super::MuTensorNumerator`] saved by
@@ -139,6 +147,9 @@ impl TensorNumerator {
     /// coefficients.
     pub fn new(rank: usize, lanes: usize) -> Self {
         let ncoeff = ncoeff(rank);
+        let len = lanes
+            .checked_mul(ncoeff)
+            .expect("TensorNumerator::new: the coefficient count exceeds usize");
         // Two jet levels of at most thirteen components each.
         let level = if rank == 0 {
             1
@@ -149,11 +160,44 @@ impl TensorNumerator {
             rank,
             ncoeff,
             lanes,
-            coefficients: vec![C64::ZERO; lanes * ncoeff],
+            coefficients: vec![C64::ZERO; len],
             work: vec![C64::ZERO; 2 * 13 * level],
             spare: Vec::new(),
             declared: None,
+            accel: TensorAccel::default(),
+            shared: false,
         }
+    }
+
+    /// Contract runs of at least four consecutive rows with bitwise identical
+    /// cut vectors (the lanes of one phase-space point, e.g. helicity or
+    /// colour lanes evaluated together) with their shared monomial jets
+    /// instead of one Horner sweep per row: the monomial jets of the cut are
+    /// formed once and each row is a matrix product with its coefficients.
+    ///
+    /// Accuracy: the contraction sums the same terms as the Horner sweep in
+    /// another order, so values agree with it to rounding, not bitwise, and
+    /// a cancellation between terms is resolved differently (a lane whose
+    /// terms cancel can lose digits the sweep keeps, or the converse). Runs
+    /// whose cut-vector components would take a monomial out of the normal
+    /// binary64 range (non-finite components, or products of `rank`
+    /// components beyond `2^±960`) are swept instead; products of a
+    /// coefficient and a monomial can still underflow where the sweep's
+    /// partial products do not, and any row whose contracted output is
+    /// non-finite is recomputed with the Horner sweep. Use it for unchecked
+    /// evaluations only: checked evaluations
+    /// ([`super::FastOptions::cancellation_rescue`]) reject a shared numerator
+    /// with [`Error::Unsupported`], while
+    /// [`super::FastAmplitude::evaluate_grouped_tensor`] turns it on only
+    /// without `cancellation_rescue`. Default `false`: every value bitwise the
+    /// scalar sweep's.
+    pub fn set_shared_kinematics(&mut self, shared: bool) {
+        self.shared = shared;
+    }
+
+    /// Whether [`Self::set_shared_kinematics`] is on.
+    pub fn shared_kinematics(&self) -> bool {
+        self.shared
     }
 
     pub fn rank(&self) -> usize {
@@ -170,9 +214,14 @@ impl TensorNumerator {
     }
 
     /// Change the number of lanes; coefficients of retained lanes are kept.
+    /// Panics where `lanes * ncoeff` exceeds `usize`.
     pub fn set_lanes(&mut self, lanes: usize) {
+        let len = lanes
+            .checked_mul(self.ncoeff)
+            .expect("TensorNumerator::set_lanes: the coefficient count exceeds usize");
+        self.accel.invalidate();
         self.lanes = lanes;
-        self.coefficients.resize(lanes * self.ncoeff, C64::ZERO);
+        self.coefficients.resize(len, C64::ZERO);
     }
 
     /// Lane-major coefficients (`lanes * ncoeff`).
@@ -181,6 +230,7 @@ impl TensorNumerator {
     }
 
     pub fn coefficients_mut(&mut self) -> &mut [C64] {
+        self.accel.invalidate();
         &mut self.coefficients
     }
 
@@ -189,18 +239,21 @@ impl TensorNumerator {
     }
 
     pub fn lane_coefficients_mut(&mut self, lane: usize) -> &mut [C64] {
+        self.accel.invalidate();
         &mut self.coefficients[lane * self.ncoeff..(lane + 1) * self.ncoeff]
     }
 
     /// Replace all coefficients with a lane-major `lanes * ncoeff` buffer.
     pub fn set_coefficients(&mut self, lanes: usize, coefficients: &[C64]) -> Result<()> {
-        if coefficients.len() != lanes * self.ncoeff {
+        let expected = coefficient_count(self.ncoeff, lanes)?;
+        if coefficients.len() != expected {
             return Err(Error::Shape {
                 name: "tensor coefficients",
-                expected: lanes * self.ncoeff,
+                expected,
                 actual: coefficients.len(),
             });
         }
+        self.accel.invalidate();
         self.lanes = lanes;
         self.coefficients.clear();
         self.coefficients.extend_from_slice(coefficients);
@@ -218,10 +271,10 @@ impl TensorNumerator {
     }
 
     fn check_rows(rows: usize, out: usize, width: usize) -> Result<()> {
-        if out != rows * width {
+        if rows.checked_mul(width) != Some(out) {
             return Err(Error::Shape {
                 name: "tensor numerator output",
-                expected: rows * width,
+                expected: rows.saturating_mul(width),
                 actual: out,
             });
         }
@@ -236,9 +289,27 @@ impl TensorNumerator {
     }
 }
 
+/// `lanes * ncoeff` coefficients, or `Err` where the count exceeds `usize`.
+pub(super) fn coefficient_count(ncoeff: usize, lanes: usize) -> Result<usize> {
+    let count = lanes.checked_mul(ncoeff).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "tensor numerator of {lanes} lanes with {ncoeff} coefficients each: the coefficient count exceeds usize"
+        ))
+    })?;
+    if count
+        .checked_mul(std::mem::size_of::<C64>())
+        .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        return Err(Error::Unsupported(format!(
+            "tensor numerator of {lanes} lanes with {ncoeff} coefficients each: allocation size exceeds isize::MAX"
+        )));
+    }
+    Ok(count)
+}
+
 /// Ten-build split sizes of the homogeneous rank-`d` block.
 #[inline(always)]
-fn splits(d: usize) -> (usize, usize, usize) {
+pub(super) fn splits(d: usize) -> (usize, usize, usize) {
     (d, d * (d + 1) / 2, ncoeff_homogeneous(d - 1))
 }
 
@@ -256,31 +327,61 @@ pub(super) fn horner_scalar(
     }
     let level = ncoeff_homogeneous(rank - 1);
     let (buf_a, buf_b) = work.split_at_mut(level);
-    let (mut cur, mut nxt) = (buf_a, &mut buf_b[..level]);
+    horner_scalar_g::<C64>(|k| c[k], rank, q, all_blocks, buf_a, &mut buf_b[..level])
+}
+
+/// [`horner_scalar`] for any [`JetScalar`] (one row, or one row per lane of
+/// a lane vector): the same products and sums in the same order. `c(k)` is
+/// coefficient `k`; `buf_a`, `buf_b` hold `ncoeff_homogeneous(rank - 1)`
+/// entries each.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)] // index loops: the scalar sweep's order
+pub(super) fn horner_scalar_g<T: JetScalar>(
+    c: impl Fn(usize) -> T,
+    rank: usize,
+    q: &[T; 4],
+    all_blocks: bool,
+    buf_a: &mut [T],
+    buf_b: &mut [T],
+) -> T {
+    if rank == 0 {
+        return c(0);
+    }
+    let level = ncoeff_homogeneous(rank - 1);
+    let (mut cur, mut nxt) = (&mut buf_a[..level], &mut buf_b[..level]);
     let mut d = rank;
     loop {
         let (r1, r2, r3) = splits(d);
         let next = &mut nxt[..r3];
-        let g: &[C64] = if d == rank {
+        if d == rank {
             let off = block_offset(d);
-            &c[off..off + ncoeff_homogeneous(d)]
-        } else {
-            &cur[..ncoeff_homogeneous(d)]
-        };
-        for i in 0..r3 {
-            next[i] = g[1 + r1 + r2 + i] * q[3];
-        }
-        for i in 0..r2 {
-            next[i] += g[1 + r1 + i] * q[2];
-        }
-        for i in 0..r1 {
-            next[i] += g[1 + i] * q[1];
-        }
-        next[0] += g[0] * q[0];
-        if all_blocks {
-            let low = &c[block_offset(d - 1)..block_offset(d - 1) + r3];
             for i in 0..r3 {
-                next[i] += low[i];
+                next[i] = c(off + 1 + r1 + r2 + i) * q[3];
+            }
+            for i in 0..r2 {
+                next[i] += c(off + 1 + r1 + i) * q[2];
+            }
+            for i in 0..r1 {
+                next[i] += c(off + 1 + i) * q[1];
+            }
+            next[0] += c(off) * q[0];
+        } else {
+            let g = &cur[..ncoeff_homogeneous(d)];
+            for i in 0..r3 {
+                next[i] = g[1 + r1 + r2 + i] * q[3];
+            }
+            for i in 0..r2 {
+                next[i] += g[1 + r1 + i] * q[2];
+            }
+            for i in 0..r1 {
+                next[i] += g[1 + i] * q[1];
+            }
+            next[0] += g[0] * q[0];
+        }
+        if all_blocks {
+            let low = block_offset(d - 1);
+            for i in 0..r3 {
+                next[i] += c(low + i);
             }
         }
         std::mem::swap(&mut cur, &mut nxt);
@@ -329,8 +430,8 @@ pub(super) fn horner_jet<P: Jet<L>, const L: usize>(
     xv: &[CMom; 4],
     work: &mut [C64],
 ) -> [C64; L] {
-    let mut result = [C64::ZERO; L];
     if rank == 0 {
+        let mut result = [C64::ZERO; L];
         result[0] = c[0];
         return result;
     }
@@ -338,30 +439,52 @@ pub(super) fn horner_jet<P: Jet<L>, const L: usize>(
     let xs = [slot(0), slot(1), slot(2), slot(3)];
     let level = ncoeff_homogeneous(rank - 1);
     let (buf_a, buf_b) = work.split_at_mut(level * L);
-    let (mut cur, _) = buf_a.as_chunks_mut::<L>();
-    let (mut nxt, _) = buf_b[..level * L].as_chunks_mut::<L>();
+    let (cur, _) = buf_a.as_chunks_mut::<L>();
+    let (nxt, _) = buf_b[..level * L].as_chunks_mut::<L>();
+    horner_jet_g::<P, C64, L>(|k| c[k], rank, &xs, cur, nxt)
+}
+
+/// [`horner_jet`] for any [`JetScalar`] (one row, or one row per lane of a
+/// lane vector): the same jet products in the same order. `c(k)` is
+/// coefficient `k`, `xs[mu][s]` the component `mu` of cut-vector slot `s`;
+/// `cur` and `nxt` hold `ncoeff_homogeneous(rank - 1)` jets each.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)] // index loops: the scalar sweep's order
+pub(super) fn horner_jet_g<P: Jet<L>, T: JetScalar, const L: usize>(
+    c: impl Fn(usize) -> T,
+    rank: usize,
+    xs: &[[T; 4]; 4],
+    cur: &mut [[T; L]],
+    nxt: &mut [[T; L]],
+) -> [T; L] {
+    let mut result = [T::ZERO; L];
+    if rank == 0 {
+        result[0] = c(0);
+        return result;
+    }
+    let level = ncoeff_homogeneous(rank - 1);
+    let (mut cur, mut nxt) = (&mut cur[..level], &mut nxt[..level]);
     // Level R: scalar coefficients times the cut-vector slots.
     {
         let d = rank;
         let off = block_offset(d);
         let (r1, r2, r3) = splits(d);
-        let g = &c[off..off + ncoeff_homogeneous(d)];
-        let (g1, g2, g3) = (&g[1..1 + r1], &g[1 + r1..1 + r1 + r2], &g[1 + r1 + r2..]);
+        let (o1, o2, o3) = (off + 1, off + 1 + r1, off + 1 + r1 + r2);
         let out = &mut cur[..r3];
         for i in 0..r3 {
-            P::first_set(&mut out[i], g3[i], &xs[3]);
+            P::first_set(&mut out[i], c(o3 + i), &xs[3]);
             if i < r2 {
-                P::first_acc(&mut out[i], g2[i], &xs[2]);
+                P::first_acc(&mut out[i], c(o2 + i), &xs[2]);
                 if i < r1 {
-                    P::first_acc(&mut out[i], g1[i], &xs[1]);
+                    P::first_acc(&mut out[i], c(o1 + i), &xs[1]);
                 }
             }
         }
-        P::first_acc(&mut out[0], g[0], &xs[0]);
+        P::first_acc(&mut out[0], c(off), &xs[0]);
         if let Some(pure) = P::PURE[1] {
-            let low = &c[block_offset(d - 1)..block_offset(d - 1) + r3];
+            let low = block_offset(d - 1);
             for i in 0..r3 {
-                out[i][pure] += low[i];
+                out[i][pure] += c(low + i);
             }
         }
     }
@@ -384,9 +507,9 @@ pub(super) fn horner_jet<P: Jet<L>, const L: usize>(
         P::mul_acc(&mut out[0], &g[0], &xs[0]);
         let power = rank - d + 1;
         if let Some(pure) = P::PURE.get(power).copied().flatten() {
-            let low = &c[block_offset(d - 1)..block_offset(d - 1) + r3];
+            let low = block_offset(d - 1);
             for i in 0..r3 {
-                out[i][pure] += low[i];
+                out[i][pure] += c(low + i);
             }
         }
         cur_len = r3;
@@ -574,7 +697,33 @@ pub(super) fn t2_output_k4(jet: &[C64; 22], p: &[C64; 3], out: &mut [C64]) {
     out[o + 8] = a4 + b2 * p[2] + c * (p[2] * p[2]);
 }
 
-impl TensorNumerator {
+/// The numerator methods of [`TensorNumerator`] and [`TensorView`] on
+/// borrowed coefficients and workspaces.
+struct Core<'a> {
+    co: Coefficients<'a>,
+    accel: &'a mut TensorAccel,
+    work: &'a mut Vec<C64>,
+    /// [`TensorNumerator::set_shared_kinematics`] of the numerator (never
+    /// a property of the reused workspaces).
+    shared: bool,
+}
+
+impl Core<'_> {
+    fn check_rows(rows: usize, out: usize, width: usize) -> Result<()> {
+        TensorNumerator::check_rows(rows, out, width)
+    }
+
+    /// Every row's lane must exist.
+    fn check_lanes(&self, lanes: &[usize]) -> Result<()> {
+        match lanes.iter().find(|&&lane| lane >= self.co.lanes) {
+            Some(&lane) => Err(Error::Lane {
+                lane,
+                lanes: self.co.lanes,
+            }),
+            None => Ok(()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn t3_rows<P: Jet<L>, const K: usize, const L: usize>(
         &mut self,
@@ -585,19 +734,26 @@ impl TensorNumerator {
         param: &[C64],
         out: &mut [C64],
     ) -> Result<()> {
-        let rank = self.rank;
-        let ncoeff = self.ncoeff;
-        for (row, &lane) in lanes.iter().enumerate() {
-            if lane >= self.lanes {
-                return Err(Error::Lane {
-                    lane,
-                    lanes: self.lanes,
-                });
+        self.check_lanes(lanes)?;
+        let accel = &mut *self.accel;
+        accel.xv.clear();
+        accel
+            .xv
+            .extend((0..lanes.len()).map(|r| [e3[r], a[r], e4[r], [C64::ZERO; 4]]));
+        jet_rows::<P, L>(self.co, accel, lanes, self.shared);
+        let (jets, _) = accel.jets.as_chunks::<L>();
+        for (row, jet) in jets.iter().enumerate() {
+            let slot = &mut out[row * L..(row + 1) * L];
+            t3_output(jet, K, param[row], slot);
+            if self.shared && !slot.iter().all(|z| z.is_finite()) {
+                let fallback = super::tensor_simd::scalar_jet::<P, L>(
+                    self.co.lane(lanes[row]),
+                    self.co.rank,
+                    &accel.xv[row],
+                    &mut accel.work,
+                );
+                t3_output(&fallback, K, param[row], slot);
             }
-            let c = &self.coefficients[lane * ncoeff..(lane + 1) * ncoeff];
-            let xv = [e3[row], a[row], e4[row], [C64::ZERO; 4]];
-            let jet = horner_jet::<P, L>(c, rank, &xv, &mut self.work);
-            t3_output(&jet, K, param[row], &mut out[row * L..(row + 1) * L]);
         }
         Ok(())
     }
@@ -613,59 +769,66 @@ impl TensorNumerator {
         param: &[[C64; 3]],
         out: &mut [C64],
     ) -> Result<()> {
-        let rank = self.rank;
-        let ncoeff = self.ncoeff;
-        for (row, &lane) in lanes.iter().enumerate() {
-            if lane >= self.lanes {
-                return Err(Error::Lane {
-                    lane,
-                    lanes: self.lanes,
-                });
+        self.check_lanes(lanes)?;
+        let accel = &mut *self.accel;
+        accel.xv.clear();
+        accel
+            .xv
+            .extend((0..lanes.len()).map(|r| [e3[r], a0[r], a1[r], e4[r]]));
+        jet_rows::<P, L>(self.co, accel, lanes, self.shared);
+        let (jets, _) = accel.jets.as_chunks::<L>();
+        for (row, jet) in jets.iter().enumerate() {
+            let slot = &mut out[row * L..(row + 1) * L];
+            t2_output(jet, K, &param[row], slot);
+            if self.shared && !slot.iter().all(|z| z.is_finite()) {
+                let fallback = super::tensor_simd::scalar_jet::<P, L>(
+                    self.co.lane(lanes[row]),
+                    self.co.rank,
+                    &accel.xv[row],
+                    &mut accel.work,
+                );
+                t2_output(&fallback, K, &param[row], slot);
             }
-            let c = &self.coefficients[lane * ncoeff..(lane + 1) * ncoeff];
-            let xv = [e3[row], a0[row], a1[row], e4[row]];
-            let jet = horner_jet::<P, L>(c, rank, &xv, &mut self.work);
-            t2_output(&jet, K, &param[row], &mut out[row * L..(row + 1) * L]);
         }
         Ok(())
     }
-}
 
-impl TensorNumerator {
+    /// `horner_scalar` of every row at `q[row]`.
+    fn scalar_rows(
+        &mut self,
+        lanes: &[usize],
+        q: &[CMom],
+        all_blocks: bool,
+        out: &mut [C64],
+    ) -> Result<()> {
+        self.check_lanes(lanes)?;
+        let accel = &mut *self.accel;
+        accel.xv.clear();
+        accel.xv.extend(
+            q[..lanes.len()]
+                .iter()
+                .map(|q| [*q, [C64::ZERO; 4], [C64::ZERO; 4], [C64::ZERO; 4]]),
+        );
+        scalar_rows(self.co, accel, lanes, all_blocks, self.shared);
+        out.copy_from_slice(&accel.jets);
+        Ok(())
+    }
+
     /// Grow the jet workspace for the rank n+2 jets (once, on first use).
     fn reserve_x2(&mut self, l: usize) {
-        let needed = work_len_x2(self.rank, l);
+        let needed = work_len_x2(self.co.rank, l);
         if self.work.len() < needed {
             self.work.resize(needed, C64::ZERO);
         }
     }
-}
 
-impl FastNumerator for TensorNumerator {
-    fn rank(&self) -> usize {
-        self.rank
-    }
-
-    fn evaluate(
-        &mut self,
-        _cut: &[usize],
-        lanes: &[usize],
-        q: &[CMom],
-        _mu_squared: &[C64],
-        out: &mut [C64],
-    ) -> Result<()> {
+    fn evaluate(&mut self, lanes: &[usize], q: &[CMom], out: &mut [C64]) -> Result<()> {
         Self::check_rows(lanes.len(), out.len(), 1)?;
-        for (row, &lane) in lanes.iter().enumerate() {
-            self.lane(lane)?;
-            let c = &self.coefficients[lane * self.ncoeff..(lane + 1) * self.ncoeff];
-            out[row] = horner_scalar(c, self.rank, &q[row], true, &mut self.work);
-        }
-        Ok(())
+        self.scalar_rows(lanes, q, true, out)
     }
 
     fn mu_expansion(
         &mut self,
-        _cut: &[usize],
         lanes: &[usize],
         v0: &[CMom],
         v1: Option<&[CMom]>,
@@ -674,65 +837,46 @@ impl FastNumerator for TensorNumerator {
         match v1 {
             None => {
                 Self::check_rows(lanes.len(), out.len(), 1)?;
-                for (row, &lane) in lanes.iter().enumerate() {
-                    self.lane(lane)?;
-                    let c = &self.coefficients[lane * self.ncoeff..(lane + 1) * self.ncoeff];
-                    out[row] = horner_scalar(c, self.rank, &v0[row], false, &mut self.work);
-                }
+                self.scalar_rows(lanes, v0, false, out)
             }
             Some(v1) => {
                 Self::check_rows(lanes.len(), out.len(), 2)?;
-                let rank = self.rank;
-                let ncoeff = self.ncoeff;
-                for (row, &lane) in lanes.iter().enumerate() {
-                    if lane >= self.lanes {
-                        return Err(Error::Lane {
-                            lane,
-                            lanes: self.lanes,
-                        });
-                    }
-                    let c = &self.coefficients[lane * ncoeff..(lane + 1) * ncoeff];
-                    let xv = [v0[row], v1[row], [C64::ZERO; 4], [C64::ZERO; 4]];
-                    let jet = horner_jet::<jets::Mu, 2>(c, rank, &xv, &mut self.work);
-                    out[2 * row..2 * row + 2].copy_from_slice(&jet);
-                }
+                self.check_lanes(lanes)?;
+                let accel = &mut *self.accel;
+                accel.xv.clear();
+                accel.xv.extend(
+                    (0..lanes.len()).map(|r| [v0[r], v1[r], [C64::ZERO; 4], [C64::ZERO; 4]]),
+                );
+                jet_rows::<jets::Mu, 2>(self.co, accel, lanes, self.shared);
+                out.copy_from_slice(&accel.jets);
+                Ok(())
             }
         }
-        Ok(())
     }
 
-    /// The rank n+2 box expansion `q = t v0 + v1`: the leading three
-    /// coefficients of `N(q)` (this numerator ignores `mu²`, so `beta` does
-    /// not enter).
-    #[inline(never)]
     fn mu_expansion_x2(
         &mut self,
-        _cut: &[usize],
         lanes: &[usize],
         v0: &[CMom],
         v1: &[CMom],
-        _beta: &[C64],
         out: &mut [C64],
     ) -> Result<()> {
         Self::check_rows(lanes.len(), out.len(), 3)?;
+        self.check_lanes(lanes)?;
         self.reserve_x2(3);
-        let (rank, ncoeff) = (self.rank, self.ncoeff);
+        let rank = self.co.rank;
         for (row, &lane) in lanes.iter().enumerate() {
-            self.lane(lane)?;
-            let c = &self.coefficients[lane * ncoeff..(lane + 1) * ncoeff];
             let xv = [v0[row], v1[row], [C64::ZERO; 4], [C64::ZERO; 4]];
-            let jet = horner_jet_x2::<jets::Mu3, 3>(c, rank, &xv, &mut self.work);
+            let c = &self.co.c[lane * self.co.ncoeff..(lane + 1) * self.co.ncoeff];
+            let jet = horner_jet_x2::<jets::Mu3, 3>(c, rank, &xv, self.work);
             out[3 * row..3 * row + 3].copy_from_slice(&jet);
         }
         Ok(())
     }
 
-    /// `mindeg` 5 (rank n+2 triangles) with the `T3K5` jet; `t3_expansion`
-    /// keeps Ninja's depth limit of 4.
-    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn t3_expansion_x2(
         &mut self,
-        _cut: &[usize],
         lanes: &[usize],
         a: &[CMom],
         e3: &[CMom],
@@ -741,24 +885,21 @@ impl FastNumerator for TensorNumerator {
         out: &mut [C64],
     ) -> Result<()> {
         Self::check_rows(lanes.len(), out.len(), t3_len(5))?;
+        self.check_lanes(lanes)?;
         self.reserve_x2(12);
-        let (rank, ncoeff) = (self.rank, self.ncoeff);
+        let rank = self.co.rank;
         for (row, &lane) in lanes.iter().enumerate() {
-            self.lane(lane)?;
-            let c = &self.coefficients[lane * ncoeff..(lane + 1) * ncoeff];
             let xv = [e3[row], a[row], e4[row], [C64::ZERO; 4]];
-            let jet = horner_jet_x2::<jets::T3K5, 12>(c, rank, &xv, &mut self.work);
+            let c = &self.co.c[lane * self.co.ncoeff..(lane + 1) * self.co.ncoeff];
+            let jet = horner_jet_x2::<jets::T3K5, 12>(c, rank, &xv, self.work);
             t3_output(&jet, 5, param[row], &mut out[row * 12..(row + 1) * 12]);
         }
         Ok(())
     }
 
-    /// `mindeg` 4 (rank n+2 bubbles) with the `T2K4` jet; `t2_expansion`
-    /// keeps Ninja's depth limit of 3.
-    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn t2_expansion_x2(
         &mut self,
-        _cut: &[usize],
         lanes: &[usize],
         a0: &[CMom],
         a1: &[CMom],
@@ -768,26 +909,21 @@ impl FastNumerator for TensorNumerator {
         out: &mut [C64],
     ) -> Result<()> {
         Self::check_rows(lanes.len(), out.len(), t2_len(4))?;
+        self.check_lanes(lanes)?;
         self.reserve_x2(22);
-        let (rank, ncoeff) = (self.rank, self.ncoeff);
+        let rank = self.co.rank;
         for (row, &lane) in lanes.iter().enumerate() {
-            self.lane(lane)?;
-            let c = &self.coefficients[lane * ncoeff..(lane + 1) * ncoeff];
             let xv = [e3[row], a0[row], a1[row], e4[row]];
-            let jet = horner_jet_x2::<jets::T2K4, 22>(c, rank, &xv, &mut self.work);
+            let c = &self.co.c[lane * self.co.ncoeff..(lane + 1) * self.co.ncoeff];
+            let jet = horner_jet_x2::<jets::T2K4, 22>(c, rank, &xv, self.work);
             t2_output_k4(&jet, &param[row], &mut out[row * 22..(row + 1) * 22]);
         }
         Ok(())
     }
 
-    fn tensor_coefficients(&self, lane: usize) -> Option<&[C64]> {
-        self.coefficients
-            .get(lane * self.ncoeff..(lane + 1) * self.ncoeff)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn t3_expansion(
         &mut self,
-        _cut: &[usize],
         lanes: &[usize],
         a: &[CMom],
         e3: &[CMom],
@@ -809,9 +945,9 @@ impl FastNumerator for TensorNumerator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn t2_expansion(
         &mut self,
-        _cut: &[usize],
         lanes: &[usize],
         a0: &[CMom],
         a1: &[CMom],
@@ -832,6 +968,276 @@ impl FastNumerator for TensorNumerator {
             _ => self.t2_rows::<jets::T2K3, 3, 13>(lanes, a0, a1, e3, e4, param, out),
         }
     }
+}
+
+impl TensorNumerator {
+    /// The numerator methods' view of this numerator.
+    #[inline(always)]
+    fn core(&mut self) -> Core<'_> {
+        Core {
+            co: Coefficients {
+                c: &self.coefficients,
+                rank: self.rank,
+                ncoeff: self.ncoeff,
+                lanes: self.lanes,
+            },
+            accel: &mut self.accel,
+            work: &mut self.work,
+            shared: self.shared,
+        }
+    }
+}
+
+/// The [`FastNumerator`] methods shared by [`TensorNumerator`] and
+/// [`TensorView`] (all but the rank and rank-lowering ones).
+macro_rules! tensor_numerator_methods {
+    () => {
+        fn evaluate(
+            &mut self,
+            _cut: &[usize],
+            lanes: &[usize],
+            q: &[CMom],
+            _mu_squared: &[C64],
+            out: &mut [C64],
+        ) -> Result<()> {
+            self.core().evaluate(lanes, q, out)
+        }
+
+        fn mu_expansion(
+            &mut self,
+            _cut: &[usize],
+            lanes: &[usize],
+            v0: &[CMom],
+            v1: Option<&[CMom]>,
+            out: &mut [C64],
+        ) -> Result<()> {
+            self.core().mu_expansion(lanes, v0, v1, out)
+        }
+
+        /// The rank n+2 box expansion `q = t v0 + v1`: the leading three
+        /// coefficients of `N(q)` (this numerator ignores `mu²`, so `beta`
+        /// does not enter).
+        #[inline(never)]
+        fn mu_expansion_x2(
+            &mut self,
+            _cut: &[usize],
+            lanes: &[usize],
+            v0: &[CMom],
+            v1: &[CMom],
+            _beta: &[C64],
+            out: &mut [C64],
+        ) -> Result<()> {
+            self.core().mu_expansion_x2(lanes, v0, v1, out)
+        }
+
+        /// `mindeg` 5 (rank n+2 triangles) with the `T3K5` jet;
+        /// `t3_expansion` keeps Ninja's depth limit of 4.
+        #[inline(never)]
+        fn t3_expansion_x2(
+            &mut self,
+            _cut: &[usize],
+            lanes: &[usize],
+            a: &[CMom],
+            e3: &[CMom],
+            e4: &[CMom],
+            param: &[C64],
+            out: &mut [C64],
+        ) -> Result<()> {
+            self.core().t3_expansion_x2(lanes, a, e3, e4, param, out)
+        }
+
+        /// `mindeg` 4 (rank n+2 bubbles) with the `T2K4` jet;
+        /// `t2_expansion` keeps Ninja's depth limit of 3.
+        #[inline(never)]
+        fn t2_expansion_x2(
+            &mut self,
+            _cut: &[usize],
+            lanes: &[usize],
+            a0: &[CMom],
+            a1: &[CMom],
+            e3: &[CMom],
+            e4: &[CMom],
+            param: &[[C64; 3]],
+            out: &mut [C64],
+        ) -> Result<()> {
+            self.core()
+                .t2_expansion_x2(lanes, a0, a1, e3, e4, param, out)
+        }
+
+        fn tensor_coefficients(&self, lane: usize) -> Option<&[C64]> {
+            self.coefficients
+                .get(lane * self.ncoeff..(lane + 1) * self.ncoeff)
+        }
+
+        fn shares_kinematics(&self) -> bool {
+            self.shared
+        }
+
+        fn t3_expansion(
+            &mut self,
+            _cut: &[usize],
+            lanes: &[usize],
+            a: &[CMom],
+            e3: &[CMom],
+            e4: &[CMom],
+            param: &[C64],
+            mindeg: usize,
+            out: &mut [C64],
+        ) -> Result<()> {
+            self.core()
+                .t3_expansion(lanes, a, e3, e4, param, mindeg, out)
+        }
+
+        fn t2_expansion(
+            &mut self,
+            _cut: &[usize],
+            lanes: &[usize],
+            a0: &[CMom],
+            a1: &[CMom],
+            e3: &[CMom],
+            e4: &[CMom],
+            param: &[[C64; 3]],
+            mindeg: usize,
+            out: &mut [C64],
+        ) -> Result<()> {
+            self.core()
+                .t2_expansion(lanes, a0, a1, e3, e4, param, mindeg, out)
+        }
+    };
+}
+
+/// Reusable workspaces of [`TensorView`]s (one per thread and rank, say):
+/// the jet buffers and the lane-chunked coefficient copy of the lane-vector
+/// kernels. Only allocations are reused: no numerical setting (such as
+/// [`TensorView::set_shared_kinematics`]) passes from one view to the next.
+#[derive(Clone, Debug, Default)]
+pub struct TensorScratch {
+    accel: TensorAccel,
+    work: Vec<C64>,
+}
+
+/// A [`TensorNumerator`] on borrowed lane-major coefficients: the same
+/// numerator methods, without copying the coefficients into an owned
+/// numerator.
+///
+/// It cannot lower its declared rank: [`FastNumerator::lane_rank`] is
+/// unknown, so at a declared rank n+2 every lane is reduced at rank n+2 (with
+/// the rank n+2 engine and without the double-double cancellation rescue),
+/// even a lane whose coefficients above rank n+1 vanish, which an owned
+/// [`TensorNumerator`] reduces at its effective rank (bitwise as if declared
+/// there, with the rescue). Values and statuses can then differ from the
+/// owned numerator's; build the view at the effective rank (the
+/// coefficients truncated to `ncoeff(rank)` per lane) to reduce such lanes
+/// there.
+#[derive(Debug)]
+pub struct TensorView<'a> {
+    rank: usize,
+    ncoeff: usize,
+    lanes: usize,
+    coefficients: &'a [C64],
+    scratch: &'a mut TensorScratch,
+    /// [`Self::set_shared_kinematics`] (`false` for a new view).
+    shared: bool,
+}
+
+impl<'a> TensorView<'a> {
+    /// The rank-`rank` tensor numerator of `lanes` lanes whose coefficients
+    /// are `coefficients` (lane-major, `ncoeff(rank)` per lane).
+    /// `Err` where `ncoeff(rank)` or `lanes * ncoeff(rank)` exceeds `usize`
+    /// or `coefficients` has another length. The view starts with
+    /// [`Self::set_shared_kinematics`] off, whatever views used `scratch`
+    /// before.
+    pub fn new(
+        rank: usize,
+        lanes: usize,
+        coefficients: &'a [C64],
+        scratch: &'a mut TensorScratch,
+    ) -> Result<Self> {
+        let ncoeff = checked_ncoeff(rank).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "tensor numerator of rank {rank}: the coefficient count exceeds usize"
+            ))
+        })?;
+        let expected = coefficient_count(ncoeff, lanes)?;
+        if coefficients.len() != expected {
+            return Err(Error::Shape {
+                name: "tensor coefficients",
+                expected,
+                actual: coefficients.len(),
+            });
+        }
+        // `ncoeff_homogeneous(rank - 1) <= ncoeff(rank)`, and the
+        // coefficients of a lane fit in memory.
+        let level = if rank == 0 {
+            1
+        } else {
+            ncoeff_homogeneous(rank - 1)
+        };
+        let work = level.checked_mul(2 * 13).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "tensor numerator of rank {rank}: the jet workspace exceeds usize"
+            ))
+        })?;
+        if scratch.work.len() < work {
+            scratch.work.resize(work, C64::ZERO);
+        }
+        scratch.accel.invalidate();
+        Ok(Self {
+            rank,
+            ncoeff,
+            lanes,
+            coefficients,
+            scratch,
+            shared: false,
+        })
+    }
+
+    /// See [`TensorNumerator::set_shared_kinematics`] (its accuracy note
+    /// applies). A setting of this view only: the [`TensorScratch`] keeps
+    /// none.
+    pub fn set_shared_kinematics(&mut self, shared: bool) {
+        self.shared = shared;
+    }
+
+    /// Whether [`Self::set_shared_kinematics`] is on.
+    pub fn shared_kinematics(&self) -> bool {
+        self.shared
+    }
+
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    #[inline(always)]
+    fn core(&mut self) -> Core<'_> {
+        Core {
+            co: Coefficients {
+                c: self.coefficients,
+                rank: self.rank,
+                ncoeff: self.ncoeff,
+                lanes: self.lanes,
+            },
+            accel: &mut self.scratch.accel,
+            work: &mut self.scratch.work,
+            shared: self.shared,
+        }
+    }
+}
+
+impl FastNumerator for TensorView<'_> {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    tensor_numerator_methods!();
+}
+
+impl FastNumerator for TensorNumerator {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    tensor_numerator_methods!();
 
     /// The lane's rank from its coefficients (`None` for an unknown lane).
     /// Always inlined (see [`lane_rank_of`]).
@@ -873,6 +1279,7 @@ impl FastNumerator for TensorNumerator {
             &mut self.spare,
         );
         std::mem::swap(&mut self.coefficients, &mut self.spare);
+        self.accel.invalidate();
         self.declared = Some(Declared {
             rank: self.rank,
             mu_powers: 0,
@@ -888,6 +1295,7 @@ impl FastNumerator for TensorNumerator {
     #[cold]
     fn restore_rank(&mut self) {
         if let Some(declared) = self.declared.take() {
+            self.accel.invalidate();
             std::mem::swap(&mut self.coefficients, &mut self.spare);
             self.rank = declared.rank;
             self.ncoeff = declared.ncoeff;

@@ -28,7 +28,7 @@ use super::tensor::{
     t2_output, t2_output_k4, t3_len_const, t3_output, work_len_x2,
 };
 use super::tensor_jets::{self as jets, Jet};
-use super::tensor_layout::{mu_block_offset, ncoeff, ncoeff_homogeneous, ncoeff_mu};
+use super::tensor_layout::{mu_block_offset, ncoeff};
 use crate::{Error, Result};
 
 /// Batched tensor numerator `sum_k mu^(2k) T_k(q)` with per-lane coefficients.
@@ -55,25 +55,34 @@ impl MuTensorNumerator {
     /// A rank-`rank` numerator with `mu²` powers `0..=mu_powers` for `lanes`
     /// phase-space lanes, with zero coefficients. Requires `2 mu_powers <= rank`.
     pub fn new(rank: usize, mu_powers: usize, lanes: usize) -> Result<Self> {
-        if 2 * mu_powers > rank {
+        if mu_powers.checked_mul(2).is_none_or(|w| w > rank) {
             return Err(Error::Unsupported(format!(
-                "mu^{} exceeds the rank-{rank} weight (mu² counts two)",
-                2 * mu_powers
+                "mu_powers={mu_powers} exceeds the rank-{rank} weight (mu² counts two)"
             )));
         }
-        let ncoeff = ncoeff_mu(rank, mu_powers);
+        let ncoeff = super::tensor_layout::checked_ncoeff_mu(rank, mu_powers).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "mu-tensor shape (rank {rank}, mu_powers {mu_powers}) exceeds usize"
+            ))
+        })?;
+        let len = super::tensor::coefficient_count(ncoeff, lanes)?;
         let level = if rank == 0 {
             1
         } else {
-            ncoeff_homogeneous(rank - 1)
+            super::tensor_layout::checked_ncoeff_homogeneous(rank - 1).ok_or_else(|| {
+                Error::Unsupported(format!("mu-tensor rank {rank} workspace exceeds usize"))
+            })?
         };
+        let work_len = level.checked_mul(2 * 13).ok_or_else(|| {
+            Error::Unsupported(format!("mu-tensor rank {rank} workspace exceeds usize"))
+        })?;
         Ok(Self {
             rank,
             mu_powers,
             ncoeff,
             lanes,
-            coefficients: vec![C64::ZERO; lanes * ncoeff],
-            work: vec![C64::ZERO; 2 * 13 * level],
+            coefficients: vec![C64::ZERO; len],
+            work: vec![C64::ZERO; work_len],
             spare: Vec::new(),
             declared: None,
         })
@@ -104,9 +113,13 @@ impl MuTensorNumerator {
     }
 
     /// Change the number of lanes; coefficients of retained lanes are kept.
+    /// Panics where `lanes * ncoeff` exceeds `usize`.
     pub fn set_lanes(&mut self, lanes: usize) {
+        let len = lanes
+            .checked_mul(self.ncoeff)
+            .expect("MuTensorNumerator::set_lanes: the coefficient count exceeds usize");
         self.lanes = lanes;
-        self.coefficients.resize(lanes * self.ncoeff, C64::ZERO);
+        self.coefficients.resize(len, C64::ZERO);
     }
 
     /// Lane-major coefficients (`lanes * ncoeff`).
@@ -128,10 +141,11 @@ impl MuTensorNumerator {
 
     /// Replace all coefficients with a lane-major `lanes * ncoeff` buffer.
     pub fn set_coefficients(&mut self, lanes: usize, coefficients: &[C64]) -> Result<()> {
-        if coefficients.len() != lanes * self.ncoeff {
+        let expected = super::tensor::coefficient_count(self.ncoeff, lanes)?;
+        if coefficients.len() != expected {
             return Err(Error::Shape {
                 name: "mu tensor coefficients",
-                expected: lanes * self.ncoeff,
+                expected,
                 actual: coefficients.len(),
             });
         }

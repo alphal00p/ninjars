@@ -17,6 +17,7 @@ pub struct RecordingNumerator<N> {
     inner: N,
     values: Vec<C64>,
     calls: Vec<usize>,
+    call_shares_kinematics: Vec<bool>,
     lane_ranks: Vec<Option<usize>>,
 }
 
@@ -26,6 +27,7 @@ impl<N: FastNumerator> RecordingNumerator<N> {
             inner,
             values: Vec::new(),
             calls: Vec::new(),
+            call_shares_kinematics: Vec::new(),
             lane_ranks: Vec::new(),
         }
     }
@@ -42,6 +44,7 @@ impl<N: FastNumerator> RecordingNumerator<N> {
     pub fn clear(&mut self) {
         self.values.clear();
         self.calls.clear();
+        self.call_shares_kinematics.clear();
         self.lane_ranks.clear();
     }
     /// Number of recorded callbacks.
@@ -62,11 +65,13 @@ impl<N: FastNumerator> RecordingNumerator<N> {
             cursor: 0,
             lane_ranks: self.lane_ranks.clone(),
             declared: None,
+            call_shares_kinematics: self.call_shares_kinematics.clone(),
         }
     }
-    fn record(&mut self, out: &[C64]) {
+    fn record(&mut self, out: &[C64], shared: bool) {
         self.values.extend_from_slice(out);
         self.calls.push(out.len());
+        self.call_shares_kinematics.push(shared);
     }
 }
 
@@ -82,8 +87,9 @@ impl<N: FastNumerator> FastNumerator for RecordingNumerator<N> {
         mu_squared: &[C64],
         out: &mut [C64],
     ) -> Result<()> {
+        let shared = self.inner.shares_kinematics();
         self.inner.evaluate(cut, lanes, q, mu_squared, out)?;
-        self.record(out);
+        self.record(out, shared);
         Ok(())
     }
     fn mu_expansion(
@@ -94,8 +100,9 @@ impl<N: FastNumerator> FastNumerator for RecordingNumerator<N> {
         v1: Option<&[CMom]>,
         out: &mut [C64],
     ) -> Result<()> {
+        let shared = self.inner.shares_kinematics();
         self.inner.mu_expansion(cut, lanes, v0, v1, out)?;
-        self.record(out);
+        self.record(out, shared);
         Ok(())
     }
     fn mu_expansion_x2(
@@ -107,8 +114,9 @@ impl<N: FastNumerator> FastNumerator for RecordingNumerator<N> {
         beta: &[C64],
         out: &mut [C64],
     ) -> Result<()> {
+        let shared = self.inner.shares_kinematics();
         self.inner.mu_expansion_x2(cut, lanes, v0, v1, beta, out)?;
-        self.record(out);
+        self.record(out, shared);
         Ok(())
     }
     fn t3_expansion(
@@ -122,9 +130,10 @@ impl<N: FastNumerator> FastNumerator for RecordingNumerator<N> {
         mindeg: usize,
         out: &mut [C64],
     ) -> Result<()> {
+        let shared = self.inner.shares_kinematics();
         self.inner
             .t3_expansion(cut, lanes, a, e3, e4, param, mindeg, out)?;
-        self.record(out);
+        self.record(out, shared);
         Ok(())
     }
     fn t2_expansion(
@@ -139,9 +148,10 @@ impl<N: FastNumerator> FastNumerator for RecordingNumerator<N> {
         mindeg: usize,
         out: &mut [C64],
     ) -> Result<()> {
+        let shared = self.inner.shares_kinematics();
         self.inner
             .t2_expansion(cut, lanes, a0, a1, e3, e4, param, mindeg, out)?;
-        self.record(out);
+        self.record(out, shared);
         Ok(())
     }
     fn t3_expansion_x2(
@@ -154,9 +164,10 @@ impl<N: FastNumerator> FastNumerator for RecordingNumerator<N> {
         param: &[C64],
         out: &mut [C64],
     ) -> Result<()> {
+        let shared = self.inner.shares_kinematics();
         self.inner
             .t3_expansion_x2(cut, lanes, a, e3, e4, param, out)?;
-        self.record(out);
+        self.record(out, shared);
         Ok(())
     }
     fn t2_expansion_x2(
@@ -170,9 +181,10 @@ impl<N: FastNumerator> FastNumerator for RecordingNumerator<N> {
         param: &[[C64; 3]],
         out: &mut [C64],
     ) -> Result<()> {
+        let shared = self.inner.shares_kinematics();
         self.inner
             .t2_expansion_x2(cut, lanes, a0, a1, e3, e4, param, out)?;
-        self.record(out);
+        self.record(out, shared);
         Ok(())
     }
     fn lane_rank(&mut self, lane: usize) -> Option<usize> {
@@ -189,6 +201,9 @@ impl<N: FastNumerator> FastNumerator for RecordingNumerator<N> {
     fn restore_rank(&mut self) {
         self.inner.restore_rank();
     }
+    fn shares_kinematics(&self) -> bool {
+        self.inner.shares_kinematics()
+    }
 }
 
 /// Returns recorded numerator outputs in call order at O(1) cost per call,
@@ -204,6 +219,9 @@ pub struct ReplayNumerator {
     lane_ranks: Vec<Option<usize>>,
     /// The recorded rank while lowered.
     declared: Option<usize>,
+    /// Per recorded callback, whether the recorded numerator reported
+    /// [`FastNumerator::shares_kinematics`].
+    call_shares_kinematics: Vec<bool>,
 }
 
 impl ReplayNumerator {
@@ -315,6 +333,17 @@ impl FastNumerator for ReplayNumerator {
         if let Some(rank) = self.declared.take() {
             self.rank = rank;
         }
+    }
+    fn shares_kinematics(&self) -> bool {
+        if self.call_shares_kinematics.is_empty() {
+            return false;
+        }
+        let idx = if self.call == self.call_shares_kinematics.len() {
+            0
+        } else {
+            self.call
+        };
+        self.call_shares_kinematics[idx]
     }
 }
 

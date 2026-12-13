@@ -106,6 +106,30 @@ pub const fn block_offset(rank: usize) -> usize {
     }
 }
 
+/// Checked [`ncoeff_mu`]: `None` where `2 * mu_powers > rank` or the sum
+/// exceeds `usize`.
+pub const fn checked_ncoeff_mu(rank: usize, mu_powers: usize) -> Option<usize> {
+    let Some(max_w) = mu_powers.checked_mul(2) else {
+        return None;
+    };
+    if max_w > rank {
+        return None;
+    }
+    let mut total: usize = 0;
+    let mut j: usize = 0;
+    while j <= mu_powers {
+        let Some(block) = checked_ncoeff(rank - 2 * j) else {
+            return None;
+        };
+        let Some(next) = total.checked_add(block) else {
+            return None;
+        };
+        total = next;
+        j += 1;
+    }
+    Some(total)
+}
+
 /// Coefficients of a rank-`rank` numerator with explicit `mu²` powers
 /// `0..=mu_powers` (see [`super::MuTensorNumerator`]): block `k` is a dense
 /// rank-`(rank - 2k)` tensor multiplying `mu^(2k)`, so the total is

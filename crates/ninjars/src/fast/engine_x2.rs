@@ -1876,6 +1876,9 @@ impl<N: FastNumerator + ?Sized> FastNumerator for DynNumerator<'_, N> {
         self.0
             .t2_expansion_x2(cut, lanes, a0, a1, e3, e4, param, out)
     }
+    fn shares_kinematics(&self) -> bool {
+        self.0.shares_kinematics()
+    }
 }
 
 /// A sized view of any [`FastMasters`] (see [`DynNumerator`]).

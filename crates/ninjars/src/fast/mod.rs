@@ -47,6 +47,7 @@ mod geometry;
 pub mod masters;
 pub mod numerator;
 pub mod replay;
+mod simd;
 mod subtractions;
 mod subtractions_series_x2;
 #[cfg(test)]
@@ -55,6 +56,7 @@ pub mod tensor;
 mod tensor_jets;
 pub mod tensor_layout;
 pub mod tensor_mu;
+mod tensor_simd;
 pub mod tensor_uv;
 #[cfg(test)]
 mod tests;
@@ -62,6 +64,8 @@ mod tests;
 mod tests_conditioned;
 #[cfg(test)]
 mod tests_instability;
+#[cfg(test)]
+mod tests_simd;
 #[cfg(test)]
 mod tests_x2;
 
@@ -75,7 +79,8 @@ pub use engine::{
 pub use masters::{FastMaster, FastMasters};
 pub use numerator::{FastNumerator, t2_len, t3_len};
 pub use replay::{RecordingMasters, RecordingNumerator, ReplayMasters, ReplayNumerator};
-pub use tensor::TensorNumerator;
+pub use simd::{SimdLevel, detected_simd_level, set_simd_limit, simd_level};
+pub use tensor::{TensorNumerator, TensorScratch, TensorView};
 pub use tensor_mu::MuTensorNumerator;
 pub use tensor_uv::{TensorUvResidues, tensor_uv_residue};
 
@@ -95,6 +100,40 @@ pub struct FastInput<'a> {
     pub masses_squared: &'a [C64],
     pub scales_squared: &'a [f64],
     pub s_matrix: Option<&'a [f64]>,
+}
+
+/// Inputs of a fast-path evaluation whose lanes come in groups at one
+/// kinematic point each ([`FastAmplitude::evaluate_grouped`]), e.g. the
+/// helicity or colour lanes of a phase-space point: each point's kinematics
+/// is given once.
+///
+/// For `rows` kinematic points and `n` propagators, point `row` has shifts
+/// `shifts[row * n..(row + 1) * n]`, squared masses
+/// `masses_squared[row * n..(row + 1) * n]`, squared scale
+/// `scales_squared[row]` and, if given, invariants
+/// `s_matrix[row * n * n..(row + 1) * n * n]` (all as in [`FastInput`]). Its
+/// lanes are `row_lane_offsets[row]..row_lane_offsets[row + 1]` (lanes are
+/// numbered contiguously: `row_lane_offsets` has `rows + 1` non-decreasing
+/// entries starting at 0, the last one the number of lanes).
+#[derive(Clone, Copy, Debug)]
+pub struct FastGroupedInput<'a> {
+    pub shifts: &'a [RMom],
+    pub masses_squared: &'a [C64],
+    pub scales_squared: &'a [f64],
+    pub s_matrix: Option<&'a [f64]>,
+    pub row_lane_offsets: &'a [usize],
+}
+
+impl FastGroupedInput<'_> {
+    /// The number of kinematic points.
+    pub fn rows(&self) -> usize {
+        self.row_lane_offsets.len().saturating_sub(1)
+    }
+
+    /// The number of lanes.
+    pub fn lanes(&self) -> usize {
+        self.row_lane_offsets.last().copied().unwrap_or(0)
+    }
 }
 
 /// Low parts of the rescue-precision kinematics of a [`FastInput`] (same
@@ -150,15 +189,54 @@ impl FastRefinementSource for FastRefinement<'_> {
         masses_squared: &mut [C64],
     ) -> bool {
         let n = shifts.len();
-        shifts.copy_from_slice(&self.shifts[lane * n..(lane + 1) * n]);
-        match self.s_matrix {
-            Some(s) => s_matrix.copy_from_slice(&s[lane * n * n..(lane + 1) * n * n]),
+        let Some(n2) = n.checked_mul(n) else {
+            return false;
+        };
+        if s_matrix.len() != n2 || masses_squared.len() != n {
+            return false;
+        }
+        let Some(shift_start) = lane.checked_mul(n) else {
+            return false;
+        };
+        let Some(shift_end) = shift_start.checked_add(n) else {
+            return false;
+        };
+        let Some(src_shifts) = self.shifts.get(shift_start..shift_end) else {
+            return false;
+        };
+        let src_s = match self.s_matrix {
+            Some(s) => {
+                let Some(s_start) = lane.checked_mul(n2) else {
+                    return false;
+                };
+                let Some(s_end) = s_start.checked_add(n2) else {
+                    return false;
+                };
+                let Some(slice) = s.get(s_start..s_end) else {
+                    return false;
+                };
+                Some(slice)
+            }
+            None => None,
+        };
+        let src_m = match self.masses_squared {
+            Some(m) => {
+                let Some(slice) = m.get(shift_start..shift_end) else {
+                    return false;
+                };
+                Some(slice)
+            }
+            None => None,
+        };
+        shifts.copy_from_slice(src_shifts);
+        match src_s {
+            Some(s) => s_matrix.copy_from_slice(s),
             // The invariants of the refined shifts: flagged by NaN, which the
             // re-reduction replaces by the refined shifts' own invariants.
             None => s_matrix.fill(f64::NAN),
         }
-        if let Some(m) = self.masses_squared {
-            masses_squared.copy_from_slice(&m[lane * n..(lane + 1) * n]);
+        if let Some(m) = src_m {
+            masses_squared.copy_from_slice(m);
         }
         true
     }

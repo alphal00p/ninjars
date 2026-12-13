@@ -12,9 +12,11 @@
 use super::dd::{Cd as C64, CMomD as CMom, Dd, RMomD as RMom, mp_cc, mp_cr, mp_rr};
 use super::dd_driver::{
     DdStages, FastInput, Stability, den_scale, difference_scale, dot_scale, euclidean_or, fail,
+    fail_repeat,
     gram_scale, taxicab_sum,
 };
 use super::numerator::{t2_len_le3, t3_len};
+use super::simd::JetScalar;
 use super::tensor_layout::{block_offset, ncoeff_homogeneous};
 use super::InstabilityTest;
 use crate::Result;
@@ -1550,45 +1552,53 @@ pub(super) fn tadpole_from_bubble_x1(
 // ---- tensor_jets.rs
 pub(crate) mod jets {
 #![allow(clippy::all, dead_code)]
-use super::super::dd::Cd as C64;
+use super::super::simd::JetScalar;
 
 
 /// Truncated jet algebra of one expansion kind (see `tensor.rs`).
+///
+/// Generic over the component type: `C64` for one row, or the SoA lane
+/// vectors of `simd.rs` for several rows at once (the same products in the
+/// same order, so every lane is bitwise the scalar result).
 pub(crate) trait Jet<const L: usize> {
     /// Component of the pure power `u^k`, if kept.
     const PURE: [Option<usize>; 5];
+    /// Component that one multiplication by `u` moves each component to
+    /// (`None`: dropped by the truncation).
+    const U_SHIFT: [Option<usize>; L];
     /// `out = c x` for a scalar (`u^0`) input.
-    fn first_set(out: &mut [C64; L], c: C64, x: &[C64; 4]);
+    fn first_set<T: JetScalar>(out: &mut [T; L], c: T, x: &[T; 4]);
     /// `out += c x` for a scalar (`u^0`) input.
-    fn first_acc(out: &mut [C64; L], c: C64, x: &[C64; 4]);
+    fn first_acc<T: JetScalar>(out: &mut [T; L], c: T, x: &[T; 4]);
     /// `out = g x` (truncated).
-    fn mul_set(out: &mut [C64; L], g: &[C64; L], x: &[C64; 4]);
+    fn mul_set<T: JetScalar>(out: &mut [T; L], g: &[T; L], x: &[T; 4]);
     /// `out += g x` (truncated).
-    fn mul_acc(out: &mut [C64; L], g: &[C64; L], x: &[C64; 4]);
+    fn mul_acc<T: JetScalar>(out: &mut [T; L], g: &[T; L], x: &[T; 4]);
 }
 
 pub(crate) struct T3K0;
 
 impl Jet<1> for T3K0 {
     const PURE: [Option<usize>; 5] = [Some(0), None, None, None, None];
+    const U_SHIFT: [Option<usize>; 1] = [None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 1], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 1], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 1], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 1], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 1], g: &[C64; 1], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 1], g: &[T; 1], x: &[T; 4]) {
         out[0] = g[0] * x[0];
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 1], g: &[C64; 1], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 1], g: &[T; 1], x: &[T; 4]) {
         out[0] += g[0] * x[0];
     }
 }
@@ -1597,28 +1607,29 @@ pub(crate) struct T3K1;
 
 impl Jet<2> for T3K1 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), None, None, None];
+    const U_SHIFT: [Option<usize>; 2] = [Some(1), None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 2], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 2], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 2], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 2], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 2], g: &[C64; 2], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 2], g: &[T; 2], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 2], g: &[C64; 2], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 2], g: &[T; 2], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1629,24 +1640,25 @@ pub(crate) struct T3K2;
 
 impl Jet<4> for T3K2 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), Some(2), None, None];
+    const U_SHIFT: [Option<usize>; 4] = [Some(1), Some(2), None, None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 4], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 4], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
         out[3] = c * x[2];
-        out[2] = C64::ZERO;
+        out[2] = T::ZERO;
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 4], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 4], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
         out[3] += c * x[2];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 4], g: &[C64; 4], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 4], g: &[T; 4], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1657,7 +1669,7 @@ impl Jet<4> for T3K2 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 4], g: &[C64; 4], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 4], g: &[T; 4], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1672,26 +1684,27 @@ pub(crate) struct T3K3;
 
 impl Jet<6> for T3K3 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), Some(2), Some(4), None];
+    const U_SHIFT: [Option<usize>; 6] = [Some(1), Some(2), Some(4), Some(5), None, None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 6], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 6], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
         out[3] = c * x[2];
-        out[2] = C64::ZERO;
-        out[4] = C64::ZERO;
-        out[5] = C64::ZERO;
+        out[2] = T::ZERO;
+        out[4] = T::ZERO;
+        out[5] = T::ZERO;
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 6], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 6], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
         out[3] += c * x[2];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 6], g: &[C64; 6], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 6], g: &[T; 6], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1707,7 +1720,7 @@ impl Jet<6> for T3K3 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 6], g: &[C64; 6], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 6], g: &[T; 6], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1727,29 +1740,40 @@ pub(crate) struct T3K4;
 
 impl Jet<9> for T3K4 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), Some(2), Some(4), Some(6)];
+    const U_SHIFT: [Option<usize>; 9] = [
+        Some(1),
+        Some(2),
+        Some(4),
+        Some(5),
+        Some(6),
+        Some(7),
+        None,
+        None,
+        None,
+    ];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 9], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 9], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
         out[3] = c * x[2];
-        out[2] = C64::ZERO;
-        out[4] = C64::ZERO;
-        out[5] = C64::ZERO;
-        out[6] = C64::ZERO;
-        out[7] = C64::ZERO;
-        out[8] = C64::ZERO;
+        out[2] = T::ZERO;
+        out[4] = T::ZERO;
+        out[5] = T::ZERO;
+        out[6] = T::ZERO;
+        out[7] = T::ZERO;
+        out[8] = T::ZERO;
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 9], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 9], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
         out[3] += c * x[2];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 9], g: &[C64; 9], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 9], g: &[T; 9], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1772,7 +1796,7 @@ impl Jet<9> for T3K4 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 9], g: &[C64; 9], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 9], g: &[T; 9], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1799,24 +1823,25 @@ pub(crate) struct T2K0;
 
 impl Jet<1> for T2K0 {
     const PURE: [Option<usize>; 5] = [Some(0), None, None, None, None];
+    const U_SHIFT: [Option<usize>; 1] = [None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 1], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 1], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 1], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 1], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 1], g: &[C64; 1], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 1], g: &[T; 1], x: &[T; 4]) {
         out[0] = g[0] * x[0];
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 1], g: &[C64; 1], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 1], g: &[T; 1], x: &[T; 4]) {
         out[0] += g[0] * x[0];
     }
 }
@@ -1825,23 +1850,24 @@ pub(crate) struct T2K1;
 
 impl Jet<3> for T2K1 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), None, None, None];
+    const U_SHIFT: [Option<usize>; 3] = [Some(1), None, None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 3], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 3], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
         out[2] = c * x[2];
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 3], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 3], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
         out[2] += c * x[2];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 3], g: &[C64; 3], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 3], g: &[T; 3], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1850,7 +1876,7 @@ impl Jet<3> for T2K1 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 3], g: &[C64; 3], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 3], g: &[T; 3], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1863,20 +1889,21 @@ pub(crate) struct T2K2;
 
 impl Jet<7> for T2K2 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), Some(3), None, None];
+    const U_SHIFT: [Option<usize>; 7] = [Some(1), Some(3), Some(4), None, None, None, None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 7], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 7], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
         out[2] = c * x[2];
         out[6] = c * x[3];
-        out[3] = C64::ZERO;
-        out[4] = C64::ZERO;
-        out[5] = C64::ZERO;
+        out[3] = T::ZERO;
+        out[4] = T::ZERO;
+        out[5] = T::ZERO;
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 7], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 7], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
         out[2] += c * x[2];
@@ -1884,7 +1911,7 @@ impl Jet<7> for T2K2 {
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 7], g: &[C64; 7], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 7], g: &[T; 7], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1902,7 +1929,7 @@ impl Jet<7> for T2K2 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 7], g: &[C64; 7], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 7], g: &[T; 7], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1924,26 +1951,41 @@ pub(crate) struct T2K3;
 
 impl Jet<13> for T2K3 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), Some(3), Some(7), None];
+    const U_SHIFT: [Option<usize>; 13] = [
+        Some(1),
+        Some(3),
+        Some(4),
+        Some(7),
+        Some(8),
+        Some(9),
+        Some(11),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 13], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 13], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
         out[2] = c * x[2];
         out[6] = c * x[3];
-        out[3] = C64::ZERO;
-        out[4] = C64::ZERO;
-        out[5] = C64::ZERO;
-        out[7] = C64::ZERO;
-        out[8] = C64::ZERO;
-        out[9] = C64::ZERO;
-        out[10] = C64::ZERO;
-        out[11] = C64::ZERO;
-        out[12] = C64::ZERO;
+        out[3] = T::ZERO;
+        out[4] = T::ZERO;
+        out[5] = T::ZERO;
+        out[7] = T::ZERO;
+        out[8] = T::ZERO;
+        out[9] = T::ZERO;
+        out[10] = T::ZERO;
+        out[11] = T::ZERO;
+        out[12] = T::ZERO;
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 13], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 13], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
         out[2] += c * x[2];
@@ -1951,7 +1993,7 @@ impl Jet<13> for T2K3 {
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 13], g: &[C64; 13], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 13], g: &[T; 13], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -1985,7 +2027,7 @@ impl Jet<13> for T2K3 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 13], g: &[C64; 13], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 13], g: &[T; 13], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -2023,28 +2065,29 @@ pub(crate) struct Mu;
 
 impl Jet<2> for Mu {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), None, None, None];
+    const U_SHIFT: [Option<usize>; 2] = [Some(1), None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 2], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 2], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 2], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 2], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 2], g: &[C64; 2], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 2], g: &[T; 2], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 2], g: &[C64; 2], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 2], g: &[T; 2], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -2062,32 +2105,46 @@ pub(crate) struct T3K5;
 
 impl Jet<12> for T3K5 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), Some(2), Some(4), Some(6)];
+    const U_SHIFT: [Option<usize>; 12] = [
+        Some(1),
+        Some(2),
+        Some(4),
+        Some(5),
+        Some(6),
+        Some(7),
+        Some(9),
+        Some(10),
+        Some(11),
+        None,
+        None,
+        None,
+    ];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 12], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 12], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
         out[3] = c * x[2];
-        out[2] = C64::ZERO;
-        out[4] = C64::ZERO;
-        out[5] = C64::ZERO;
-        out[6] = C64::ZERO;
-        out[7] = C64::ZERO;
-        out[8] = C64::ZERO;
-        out[9] = C64::ZERO;
-        out[10] = C64::ZERO;
-        out[11] = C64::ZERO;
+        out[2] = T::ZERO;
+        out[4] = T::ZERO;
+        out[5] = T::ZERO;
+        out[6] = T::ZERO;
+        out[7] = T::ZERO;
+        out[8] = T::ZERO;
+        out[9] = T::ZERO;
+        out[10] = T::ZERO;
+        out[11] = T::ZERO;
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 12], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 12], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
         out[3] += c * x[2];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 12], g: &[C64; 12], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 12], g: &[T; 12], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -2118,7 +2175,7 @@ impl Jet<12> for T3K5 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 12], g: &[C64; 12], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 12], g: &[T; 12], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -2157,35 +2214,59 @@ pub(crate) struct T2K4;
 
 impl Jet<22> for T2K4 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), Some(3), Some(7), Some(13)];
+    const U_SHIFT: [Option<usize>; 22] = [
+        Some(1),
+        Some(3),
+        Some(4),
+        Some(7),
+        Some(8),
+        Some(9),
+        Some(11),
+        Some(13),
+        Some(14),
+        Some(15),
+        Some(16),
+        Some(18),
+        Some(19),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 22], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 22], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
         out[2] = c * x[2];
         out[6] = c * x[3];
-        out[3] = C64::ZERO;
-        out[4] = C64::ZERO;
-        out[5] = C64::ZERO;
-        out[7] = C64::ZERO;
-        out[8] = C64::ZERO;
-        out[9] = C64::ZERO;
-        out[10] = C64::ZERO;
-        out[11] = C64::ZERO;
-        out[12] = C64::ZERO;
-        out[13] = C64::ZERO;
-        out[14] = C64::ZERO;
-        out[15] = C64::ZERO;
-        out[16] = C64::ZERO;
-        out[17] = C64::ZERO;
-        out[18] = C64::ZERO;
-        out[19] = C64::ZERO;
-        out[20] = C64::ZERO;
-        out[21] = C64::ZERO;
+        out[3] = T::ZERO;
+        out[4] = T::ZERO;
+        out[5] = T::ZERO;
+        out[7] = T::ZERO;
+        out[8] = T::ZERO;
+        out[9] = T::ZERO;
+        out[10] = T::ZERO;
+        out[11] = T::ZERO;
+        out[12] = T::ZERO;
+        out[13] = T::ZERO;
+        out[14] = T::ZERO;
+        out[15] = T::ZERO;
+        out[16] = T::ZERO;
+        out[17] = T::ZERO;
+        out[18] = T::ZERO;
+        out[19] = T::ZERO;
+        out[20] = T::ZERO;
+        out[21] = T::ZERO;
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 22], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 22], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
         out[2] += c * x[2];
@@ -2193,7 +2274,7 @@ impl Jet<22> for T2K4 {
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 22], g: &[C64; 22], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 22], g: &[T; 22], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -2252,7 +2333,7 @@ impl Jet<22> for T2K4 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 22], g: &[C64; 22], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 22], g: &[T; 22], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -2319,22 +2400,23 @@ pub(crate) struct Mu3;
 
 impl Jet<3> for Mu3 {
     const PURE: [Option<usize>; 5] = [Some(0), Some(1), Some(2), None, None];
+    const U_SHIFT: [Option<usize>; 3] = [Some(1), Some(2), None];
 
     #[inline(always)]
-    fn first_set(out: &mut [C64; 3], c: C64, x: &[C64; 4]) {
+    fn first_set<T: JetScalar>(out: &mut [T; 3], c: T, x: &[T; 4]) {
         out[0] = c * x[0];
         out[1] = c * x[1];
-        out[2] = C64::ZERO;
+        out[2] = T::ZERO;
     }
 
     #[inline(always)]
-    fn first_acc(out: &mut [C64; 3], c: C64, x: &[C64; 4]) {
+    fn first_acc<T: JetScalar>(out: &mut [T; 3], c: T, x: &[T; 4]) {
         out[0] += c * x[0];
         out[1] += c * x[1];
     }
 
     #[inline(always)]
-    fn mul_set(out: &mut [C64; 3], g: &[C64; 3], x: &[C64; 4]) {
+    fn mul_set<T: JetScalar>(out: &mut [T; 3], g: &[T; 3], x: &[T; 4]) {
         out[0] = g[0] * x[0];
         out[1] = g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -2343,7 +2425,7 @@ impl Jet<3> for Mu3 {
     }
 
     #[inline(always)]
-    fn mul_acc(out: &mut [C64; 3], g: &[C64; 3], x: &[C64; 4]) {
+    fn mul_acc<T: JetScalar>(out: &mut [T; 3], g: &[T; 3], x: &[T; 4]) {
         out[0] += g[0] * x[0];
         out[1] += g[1] * x[0];
         out[1] += g[0] * x[1];
@@ -2362,7 +2444,7 @@ pub(crate) use jets::Jet;
 // ---- tensor.rs
 /// Ten-build split sizes of the homogeneous rank-`d` block.
 #[inline(always)]
-fn splits(d: usize) -> (usize, usize, usize) {
+pub(super) fn splits(d: usize) -> (usize, usize, usize) {
     (d, d * (d + 1) / 2, ncoeff_homogeneous(d - 1))
 }
 
@@ -2380,31 +2462,61 @@ pub(super) fn horner_scalar(
     }
     let level = ncoeff_homogeneous(rank - 1);
     let (buf_a, buf_b) = work.split_at_mut(level);
-    let (mut cur, mut nxt) = (buf_a, &mut buf_b[..level]);
+    horner_scalar_g::<C64>(|k| c[k], rank, q, all_blocks, buf_a, &mut buf_b[..level])
+}
+
+/// [`horner_scalar`] for any [`JetScalar`] (one row, or one row per lane of
+/// a lane vector): the same products and sums in the same order. `c(k)` is
+/// coefficient `k`; `buf_a`, `buf_b` hold `ncoeff_homogeneous(rank - 1)`
+/// entries each.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)] // index loops: the scalar sweep's order
+pub(super) fn horner_scalar_g<T: JetScalar>(
+    c: impl Fn(usize) -> T,
+    rank: usize,
+    q: &[T; 4],
+    all_blocks: bool,
+    buf_a: &mut [T],
+    buf_b: &mut [T],
+) -> T {
+    if rank == 0 {
+        return c(0);
+    }
+    let level = ncoeff_homogeneous(rank - 1);
+    let (mut cur, mut nxt) = (&mut buf_a[..level], &mut buf_b[..level]);
     let mut d = rank;
     loop {
         let (r1, r2, r3) = splits(d);
         let next = &mut nxt[..r3];
-        let g: &[C64] = if d == rank {
+        if d == rank {
             let off = block_offset(d);
-            &c[off..off + ncoeff_homogeneous(d)]
-        } else {
-            &cur[..ncoeff_homogeneous(d)]
-        };
-        for i in 0..r3 {
-            next[i] = g[1 + r1 + r2 + i] * q[3];
-        }
-        for i in 0..r2 {
-            next[i] += g[1 + r1 + i] * q[2];
-        }
-        for i in 0..r1 {
-            next[i] += g[1 + i] * q[1];
-        }
-        next[0] += g[0] * q[0];
-        if all_blocks {
-            let low = &c[block_offset(d - 1)..block_offset(d - 1) + r3];
             for i in 0..r3 {
-                next[i] += low[i];
+                next[i] = c(off + 1 + r1 + r2 + i) * q[3];
+            }
+            for i in 0..r2 {
+                next[i] += c(off + 1 + r1 + i) * q[2];
+            }
+            for i in 0..r1 {
+                next[i] += c(off + 1 + i) * q[1];
+            }
+            next[0] += c(off) * q[0];
+        } else {
+            let g = &cur[..ncoeff_homogeneous(d)];
+            for i in 0..r3 {
+                next[i] = g[1 + r1 + r2 + i] * q[3];
+            }
+            for i in 0..r2 {
+                next[i] += g[1 + r1 + i] * q[2];
+            }
+            for i in 0..r1 {
+                next[i] += g[1 + i] * q[1];
+            }
+            next[0] += g[0] * q[0];
+        }
+        if all_blocks {
+            let low = block_offset(d - 1);
+            for i in 0..r3 {
+                next[i] += c(low + i);
             }
         }
         std::mem::swap(&mut cur, &mut nxt);
@@ -2453,8 +2565,8 @@ pub(super) fn horner_jet<P: Jet<L>, const L: usize>(
     xv: &[CMom; 4],
     work: &mut [C64],
 ) -> [C64; L] {
-    let mut result = [C64::ZERO; L];
     if rank == 0 {
+        let mut result = [C64::ZERO; L];
         result[0] = c[0];
         return result;
     }
@@ -2462,30 +2574,52 @@ pub(super) fn horner_jet<P: Jet<L>, const L: usize>(
     let xs = [slot(0), slot(1), slot(2), slot(3)];
     let level = ncoeff_homogeneous(rank - 1);
     let (buf_a, buf_b) = work.split_at_mut(level * L);
-    let (mut cur, _) = buf_a.as_chunks_mut::<L>();
-    let (mut nxt, _) = buf_b[..level * L].as_chunks_mut::<L>();
+    let (cur, _) = buf_a.as_chunks_mut::<L>();
+    let (nxt, _) = buf_b[..level * L].as_chunks_mut::<L>();
+    horner_jet_g::<P, C64, L>(|k| c[k], rank, &xs, cur, nxt)
+}
+
+/// [`horner_jet`] for any [`JetScalar`] (one row, or one row per lane of a
+/// lane vector): the same jet products in the same order. `c(k)` is
+/// coefficient `k`, `xs[mu][s]` the component `mu` of cut-vector slot `s`;
+/// `cur` and `nxt` hold `ncoeff_homogeneous(rank - 1)` jets each.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)] // index loops: the scalar sweep's order
+pub(super) fn horner_jet_g<P: Jet<L>, T: JetScalar, const L: usize>(
+    c: impl Fn(usize) -> T,
+    rank: usize,
+    xs: &[[T; 4]; 4],
+    cur: &mut [[T; L]],
+    nxt: &mut [[T; L]],
+) -> [T; L] {
+    let mut result = [T::ZERO; L];
+    if rank == 0 {
+        result[0] = c(0);
+        return result;
+    }
+    let level = ncoeff_homogeneous(rank - 1);
+    let (mut cur, mut nxt) = (&mut cur[..level], &mut nxt[..level]);
     // Level R: scalar coefficients times the cut-vector slots.
     {
         let d = rank;
         let off = block_offset(d);
         let (r1, r2, r3) = splits(d);
-        let g = &c[off..off + ncoeff_homogeneous(d)];
-        let (g1, g2, g3) = (&g[1..1 + r1], &g[1 + r1..1 + r1 + r2], &g[1 + r1 + r2..]);
+        let (o1, o2, o3) = (off + 1, off + 1 + r1, off + 1 + r1 + r2);
         let out = &mut cur[..r3];
         for i in 0..r3 {
-            P::first_set(&mut out[i], g3[i], &xs[3]);
+            P::first_set(&mut out[i], c(o3 + i), &xs[3]);
             if i < r2 {
-                P::first_acc(&mut out[i], g2[i], &xs[2]);
+                P::first_acc(&mut out[i], c(o2 + i), &xs[2]);
                 if i < r1 {
-                    P::first_acc(&mut out[i], g1[i], &xs[1]);
+                    P::first_acc(&mut out[i], c(o1 + i), &xs[1]);
                 }
             }
         }
-        P::first_acc(&mut out[0], g[0], &xs[0]);
+        P::first_acc(&mut out[0], c(off), &xs[0]);
         if let Some(pure) = P::PURE[1] {
-            let low = &c[block_offset(d - 1)..block_offset(d - 1) + r3];
+            let low = block_offset(d - 1);
             for i in 0..r3 {
-                out[i][pure] += low[i];
+                out[i][pure] += c(low + i);
             }
         }
     }
@@ -2508,9 +2642,9 @@ pub(super) fn horner_jet<P: Jet<L>, const L: usize>(
         P::mul_acc(&mut out[0], &g[0], &xs[0]);
         let power = rank - d + 1;
         if let Some(pure) = P::PURE.get(power).copied().flatten() {
-            let low = &c[block_offset(d - 1)..block_offset(d - 1) + r3];
+            let low = block_offset(d - 1);
             for i in 0..r3 {
-                out[i][pure] += low[i];
+                out[i][pure] += c(low + i);
             }
         }
         cur_len = r3;
@@ -2640,6 +2774,18 @@ pub(super) trait DdNumerator {
         mindeg: usize,
         out: &mut [C64],
     ) -> Result<()>;
+
+    /// A hint: whether this numerator contracts runs of consecutive rows
+    /// with identical cut vectors as one (e.g.
+    /// [`super::TensorNumerator::set_shared_kinematics`]). The engine then
+    /// passes a box's direct evaluations solution by solution (every row's
+    /// first solution, then every row's second) instead of row by row, so the
+    /// lanes of one kinematic point are consecutive for both solutions; each
+    /// row's values are the same either way. The default `false` keeps the
+    /// row-by-row order.
+    fn shares_kinematics(&self) -> bool {
+        false
+    }
 }
 
 // ---- engine.rs
@@ -2987,8 +3133,28 @@ impl DdStages {
             let [c1, c2, c3, c4] = p;
             self.box_rows.clear();
             self.calls.clear();
+            // The geometry of the last group (its row, `None`: failed).
+            let (mut shared_head, mut shared_row) = (usize::MAX, None::<usize>);
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
+                if self.head[lane] == shared_head {
+                    let Some(r) = shared_row else {
+                        fail_repeat(&mut self.alive, &mut self.lane_status, lane);
+                        continue;
+                    };
+                    let row = BoxRow {
+                        lane,
+                        ..self.box_rows[r]
+                    };
+                    if self.options.cancellation_rescue {
+                        self.box_lambda[b * lanes + lane] =
+                            self.box_lambda[b * lanes + self.box_rows[r].lane];
+                    }
+                    self.box_rows.push(row);
+                    shared_row = Some(self.box_rows.len() - 1);
+                    continue;
+                }
+                (shared_head, shared_row) = (self.head[lane], None);
                 let v = &input.shifts[lane * n..(lane + 1) * n];
                 let m = &input.masses_squared[lane * n..(lane + 1) * n];
                 let k0 = sub(&v[c2], &v[c1]);
@@ -3041,14 +3207,33 @@ impl DdStages {
                     }
                 }
                 self.box_rows.push(BoxRow { lane, vort, q, mid });
-                for qq in q {
-                    self.calls.lanes.push(lane);
-                    self.calls.v0.push(qq);
-                    self.calls.scalar.push(C64::ZERO);
-                }
+                shared_row = Some(self.box_rows.len() - 1);
             }
             if self.box_rows.is_empty() {
                 continue;
+            }
+            // Both solutions of every row: row by row (Ninja's order), or
+            // solution by solution for a numerator that contracts the
+            // consecutive lanes of one kinematic point together.
+            let rows = self.box_rows.len();
+            let by_solution = num.shares_kinematics();
+            let at = |r: usize, s: usize| if by_solution { s * rows + r } else { 2 * r + s };
+            if by_solution {
+                for s in 0..2 {
+                    for row in &self.box_rows {
+                        self.calls.lanes.push(row.lane);
+                        self.calls.v0.push(row.q[s]);
+                        self.calls.scalar.push(C64::ZERO);
+                    }
+                }
+            } else {
+                for row in &self.box_rows {
+                    for qq in row.q {
+                        self.calls.lanes.push(row.lane);
+                        self.calls.v0.push(qq);
+                        self.calls.scalar.push(C64::ZERO);
+                    }
+                }
             }
             self.calls.prepare_out(1);
             num.evaluate(
@@ -3060,7 +3245,7 @@ impl DdStages {
             )?;
             let cp = &self.topo.box_complements[b * (n - 4)..(b + 1) * (n - 4)];
             let mut keep = 0;
-            for r in 0..self.box_rows.len() {
+            for r in 0..rows {
                 let row = self.box_rows[r];
                 let lane = row.lane;
                 let v = &input.shifts[lane * n..(lane + 1) * n];
@@ -3087,7 +3272,7 @@ impl DdStages {
                         stable = false;
                         break;
                     }
-                    values[s] = self.calls.out[2 * r + s] / d;
+                    values[s] = self.calls.out[at(r, s)] / d;
                 }
                 if !stable {
                     fail(
@@ -3214,8 +3399,24 @@ impl DdStages {
             let p = self.topo.triangles[t];
             let [c1, c2, c3] = p;
             self.tri_rows.clear();
+            // The geometry of the last group (its row, `None`: failed).
+            let (mut shared_head, mut shared_row) = (usize::MAX, None::<usize>);
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
+                if self.head[lane] == shared_head {
+                    let Some(r) = shared_row else {
+                        fail_repeat(&mut self.alive, &mut self.lane_status, lane);
+                        continue;
+                    };
+                    let row = TriangleRow {
+                        lane,
+                        ..self.tri_rows[r]
+                    };
+                    self.tri_rows.push(row);
+                    shared_row = Some(self.tri_rows.len() - 1);
+                    continue;
+                }
+                (shared_head, shared_row) = (self.head[lane], None);
                 let v = &input.shifts[lane * n..(lane + 1) * n];
                 let m = &input.masses_squared[lane * n..(lane + 1) * n];
                 let k0 = sub(&v[c2], &v[c1]);
@@ -3240,6 +3441,7 @@ impl DdStages {
                     param,
                     e34: e.mp34(),
                 });
+                shared_row = Some(self.tri_rows.len() - 1);
             }
             if self.tri_rows.is_empty() {
                 continue;
@@ -3422,6 +3624,8 @@ impl DdStages {
             let [c1, c2] = p;
             self.bub_rows.clear();
             self.calls.clear();
+            // The row of the last group's geometry.
+            let (mut shared_head, mut shared_row) = (usize::MAX, usize::MAX);
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
                 let v = &input.shifts[lane * n..(lane + 1) * n];
@@ -3432,6 +3636,22 @@ impl DdStages {
                 if is_zero(m[c1]) && is_zero(m[c2]) && s.abs() < eps {
                     continue;
                 }
+                if self.head[lane] == shared_head {
+                    let r = shared_row;
+                    self.calls.lanes.push(lane);
+                    self.calls.v0.push(self.calls.v0[r]);
+                    self.calls.v1.push(self.calls.v1[r]);
+                    self.calls.v2.push(self.calls.v2[r]);
+                    self.calls.v3.push(self.calls.v3[r]);
+                    self.calls.params.push(self.calls.params[r]);
+                    self.bub_rows.push(BubbleRow {
+                        lane,
+                        ..self.bub_rows[r]
+                    });
+                    shared_row = self.bub_rows.len() - 1;
+                    continue;
+                }
+                (shared_head, shared_row) = (self.head[lane], self.bub_rows.len());
                 let k = sub(&v[c1], &v[c2]);
                 let e = Basis::from_single(&k, eps);
                 let (b0, b1, param) = bubble_solution(&k, &e, m[c1], m[c2]);

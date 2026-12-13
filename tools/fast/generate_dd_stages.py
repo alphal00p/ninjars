@@ -118,9 +118,11 @@ HEADER = '''//! The fast engine's triangle, bubble and tadpole stages in double-
 use super::dd::{Cd as C64, CMomD as CMom, Dd, RMomD as RMom, mp_cc, mp_cr, mp_rr};
 use super::dd_driver::{
     DdStages, FastInput, Stability, den_scale, difference_scale, dot_scale, euclidean_or, fail,
+    fail_repeat,
     gram_scale, taxicab_sum,
 };
 use super::numerator::{t2_len_le3, t3_len};
+use super::simd::JetScalar;
 use super::tensor_layout::{block_offset, ncoeff_homogeneous};
 use super::InstabilityTest;
 use crate::Result;
@@ -189,11 +191,13 @@ def jets():
 def tensor():
     t = read("tensor.rs")
     parts = [
-        item(t, "fn splits(d: usize) -> (usize, usize, usize) {"),
+        item(t, "pub(super) fn splits(d: usize) -> (usize, usize, usize) {"),
         item(t, "pub(super) fn horner_scalar("),
+        item(t, "pub(super) fn horner_scalar_g<T: JetScalar>("),
         item(t, "pub(super) const fn t3_len_const(i: usize) -> usize {"),
         item(t, "pub(super) const fn t2_offset(i: usize) -> usize {"),
         item(t, "pub(super) fn horner_jet<P: Jet<L>, const L: usize>("),
+        item(t, "pub(super) fn horner_jet_g<P: Jet<L>, T: JetScalar, const L: usize>("),
         item(t, "pub(super) fn t3_output<const L: usize>("),
         item(t, "pub(super) fn t2_output<const L: usize>("),
     ]
@@ -318,7 +322,10 @@ def numerator_trait():
     b = item(n, "    fn t2_expansion(")
     ev = item(n, "    fn evaluate(")
     mu = item(n, "    fn mu_expansion(")
-    text = "/// The expansions the double-double stages request (`FastNumerator`'s).\npub(super) trait DdNumerator {\n" + ev + "\n" + mu + "\n" + t + "\n" + b + "}\n"
+    # The box stage's row-order hint, with its default (`false`): the
+    # double-double numerator sweeps every row on its own.
+    sk = item(n, "    fn shares_kinematics(")
+    text = "/// The expansions the double-double stages request (`FastNumerator`'s).\npub(super) trait DdNumerator {\n" + ev + "\n" + mu + "\n" + t + "\n" + b + "\n" + sk + "}\n"
     return retype(text)
 
 
@@ -326,7 +333,7 @@ def generate():
     out = HEADER
     out += "// ---- geometry.rs\n" + geometry()
     out += "\n// ---- subtractions.rs\nmod subs {\n#![allow(clippy::all, dead_code, unused_variables)]\nuse super::super::dd::{Cd as C64, CMomD as CMom, Dd, RMomD as RMom, mp_cc, mp_cr, mp_rr};\n" + subtractions() + "\n}\n"
-    out += "\n// ---- tensor_jets.rs\npub(crate) mod jets {\n#![allow(clippy::all, dead_code)]\nuse super::super::dd::Cd as C64;\n" + jets().replace("pub(super) ", "pub(crate) ") + "\n}\npub(crate) use jets::Jet;\n"
+    out += "\n// ---- tensor_jets.rs\npub(crate) mod jets {\n#![allow(clippy::all, dead_code)]\nuse super::super::simd::JetScalar;\n" + jets().replace("pub(super) ", "pub(crate) ") + "\n}\npub(crate) use jets::Jet;\n"
     out += "\n// ---- tensor.rs\n" + tensor()
     out += "\n// ---- numerator.rs\n" + numerator_trait()
     out += "\n// ---- engine.rs\n" + engine()

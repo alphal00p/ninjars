@@ -97,8 +97,28 @@ impl FastAmplitude {
             let [c1, c2, c3, c4] = p;
             self.box_rows.clear();
             self.calls.clear();
+            // The geometry of the last group (its row, `None`: failed).
+            let (mut shared_head, mut shared_row) = (usize::MAX, None::<usize>);
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
+                if self.head[lane] == shared_head {
+                    let Some(r) = shared_row else {
+                        fail_repeat(&mut self.alive, &mut self.lane_status, lane);
+                        continue;
+                    };
+                    let row = BoxRow {
+                        lane,
+                        ..self.box_rows[r]
+                    };
+                    if self.options.cancellation_rescue {
+                        self.box_lambda[b * lanes + lane] =
+                            self.box_lambda[b * lanes + self.box_rows[r].lane];
+                    }
+                    self.box_rows.push(row);
+                    shared_row = Some(self.box_rows.len() - 1);
+                    continue;
+                }
+                (shared_head, shared_row) = (self.head[lane], None);
                 let v = &input.shifts[lane * n..(lane + 1) * n];
                 let m = &input.masses_squared[lane * n..(lane + 1) * n];
                 let k0 = sub(&v[c2], &v[c1]);
@@ -156,14 +176,33 @@ impl FastAmplitude {
                     q: g.q,
                     mid: g.mid,
                 });
-                for qq in g.q {
-                    self.calls.lanes.push(lane);
-                    self.calls.v0.push(qq);
-                    self.calls.scalar.push(C64::ZERO);
-                }
+                shared_row = Some(self.box_rows.len() - 1);
             }
             if self.box_rows.is_empty() {
                 continue;
+            }
+            // Both solutions of every row: row by row (Ninja's order), or
+            // solution by solution for a numerator that contracts the
+            // consecutive lanes of one kinematic point together.
+            let rows = self.box_rows.len();
+            let by_solution = num.shares_kinematics();
+            let at = |r: usize, s: usize| if by_solution { s * rows + r } else { 2 * r + s };
+            if by_solution {
+                for s in 0..2 {
+                    for row in &self.box_rows {
+                        self.calls.lanes.push(row.lane);
+                        self.calls.v0.push(row.q[s]);
+                        self.calls.scalar.push(C64::ZERO);
+                    }
+                }
+            } else {
+                for row in &self.box_rows {
+                    for qq in row.q {
+                        self.calls.lanes.push(row.lane);
+                        self.calls.v0.push(qq);
+                        self.calls.scalar.push(C64::ZERO);
+                    }
+                }
             }
             self.calls.prepare_out(1);
             num.evaluate(
@@ -175,7 +214,7 @@ impl FastAmplitude {
             )?;
             let cp = &self.topo.box_complements[b * (n - 4)..(b + 1) * (n - 4)];
             let mut keep = 0;
-            for r in 0..self.box_rows.len() {
+            for r in 0..rows {
                 let row = self.box_rows[r];
                 let lane = row.lane;
                 let v = &input.shifts[lane * n..(lane + 1) * n];
@@ -202,7 +241,7 @@ impl FastAmplitude {
                         stable = false;
                         break;
                     }
-                    values[s] = self.calls.out[2 * r + s] / d;
+                    values[s] = self.calls.out[at(r, s)] / d;
                 }
                 if !stable {
                     fail(
@@ -369,6 +408,8 @@ impl FastAmplitude {
             let [c1, c2] = p;
             self.bub_rows.clear();
             self.calls.clear();
+            // The row of the last group's geometry.
+            let (mut shared_head, mut shared_row) = (usize::MAX, usize::MAX);
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
                 let v = &input.shifts[lane * n..(lane + 1) * n];
@@ -379,6 +420,22 @@ impl FastAmplitude {
                 if is_zero(m[c1]) && is_zero(m[c2]) && s.abs() < eps {
                     continue;
                 }
+                if self.head[lane] == shared_head {
+                    let r = shared_row;
+                    self.calls.lanes.push(lane);
+                    self.calls.v0.push(self.calls.v0[r]);
+                    self.calls.v1.push(self.calls.v1[r]);
+                    self.calls.v2.push(self.calls.v2[r]);
+                    self.calls.v3.push(self.calls.v3[r]);
+                    self.calls.params.push(self.calls.params[r]);
+                    self.bub_rows.push(BubbleRow {
+                        lane,
+                        ..self.bub_rows[r]
+                    });
+                    shared_row = self.bub_rows.len() - 1;
+                    continue;
+                }
+                (shared_head, shared_row) = (self.head[lane], self.bub_rows.len());
                 let k = sub(&v[c1], &v[c2]);
                 let e = {
                     // The reference that best conditions the uncut lines.

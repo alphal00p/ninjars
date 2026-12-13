@@ -97,7 +97,6 @@ const FUNCTIONS: &[Function] = &[
                     }
                 }
                 self.box_rows.push(BoxRow { lane, vort, q, mid });
-                for qq in q {
 ",
             "                // The rank n+2 engine's geometry (box_x2.rs).
                 let Some(g) = box_geometry_x2(
@@ -114,7 +113,6 @@ const FUNCTIONS: &[Function] = &[
                     q: g.q,
                     mid: g.mid,
                 });
-                for qq in g.q {
 ",
         )],
     ),

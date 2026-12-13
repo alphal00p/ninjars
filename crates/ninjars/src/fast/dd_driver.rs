@@ -51,6 +51,15 @@ pub(super) fn fail(alive: &mut [bool], status: &mut [FastStatus], lane: usize, _
     status[lane] = FastStatus::Unstable;
 }
 
+/// A lane at the kinematic point of the previous lane, which failed there:
+/// it fails too (the binary64 pass recorded the instability).
+pub(super) fn fail_repeat(alive: &mut [bool], status: &mut [FastStatus], lane: usize) {
+    if alive[lane] {
+        alive[lane] = false;
+        status[lane] = FastStatus::Unstable;
+    }
+}
+
 pub(super) fn euclidean_or<A, B, C>(test: InstabilityTest, _: A, _: B, _: C) -> InstabilityTest {
     test
 }
@@ -80,6 +89,9 @@ pub(super) struct DdStages {
     pub(super) alive: Vec<bool>,
     pub(super) lane_status: Vec<FastStatus>,
     pub(super) active: Vec<usize>,
+    /// Per lane the first lane of its run of lanes with bitwise identical
+    /// kinematics (the stages share their geometry).
+    pub(super) head: Vec<usize>,
     pub(super) smat: Vec<Dd>,
     pub(super) vsq: Vec<Dd>,
     pub(super) bounds: Vec<(Dd, Dd)>,
@@ -109,6 +121,7 @@ impl DdStages {
             alive: Vec::new(),
             lane_status: Vec::new(),
             active: Vec::new(),
+            head: Vec::new(),
             smat: Vec::new(),
             vsq: Vec::new(),
             bounds: Vec::new(),
@@ -167,6 +180,38 @@ impl DdStages {
         self.active.extend(0..lanes);
         self.smat.clear();
         self.smat.extend(smat.iter().map(|&x| Dd::from(x)));
+        let dbits = |x: &Dd| [x.hi.to_bits(), x.lo.to_bits()];
+        let same = |a: usize, b: usize| {
+            let (va, vb) = (
+                &input.shifts[a * n..(a + 1) * n],
+                &input.shifts[b * n..(b + 1) * n],
+            );
+            let (ma, mb) = (
+                &input.masses_squared[a * n..(a + 1) * n],
+                &input.masses_squared[b * n..(b + 1) * n],
+            );
+            va.iter()
+                .flatten()
+                .zip(vb.iter().flatten())
+                .all(|(x, y)| dbits(x) == dbits(y))
+                && ma
+                    .iter()
+                    .zip(mb)
+                    .all(|(x, y)| dbits(&x.re) == dbits(&y.re) && dbits(&x.im) == dbits(&y.im))
+                && smat[a * n * n..(a + 1) * n * n]
+                    .iter()
+                    .zip(&smat[b * n * n..(b + 1) * n * n])
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        self.head.clear();
+        for lane in 0..lanes {
+            let head = if lane > 0 && same(lane - 1, lane) {
+                self.head[lane - 1]
+            } else {
+                lane
+            };
+            self.head.push(head);
+        }
         self.vsq.clear();
         self.bounds.clear();
         for lane in 0..lanes {
@@ -253,12 +298,18 @@ pub(super) fn project_light_like(v: &mut [RMomD], smat: &[f64], n: usize, eps: f
         // Solve (J Jᵀ) y = g by Gaussian elimination with partial pivoting.
         let mut y = g.clone();
         for col in 0..m {
+            // A non-finite entry (NaN or infinite, e.g. from subnormal or
+            // overflowing kinematics) leaves no usable pivot: refuse before
+            // comparing, so a NaN never reaches the ordering below.
+            if (col..m).any(|p| !a[p * m + col].is_finite()) {
+                return false;
+            }
             let piv = (col..m)
                 .max_by(|&p, &q| {
                     a[p * m + col]
                         .abs()
                         .partial_cmp(&a[q * m + col].abs())
-                        .unwrap()
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .unwrap();
             if a[piv * m + col].hi == 0. || !a[piv * m + col].is_finite() {
@@ -484,6 +535,32 @@ mod tests {
             status.success(),
             "crates/ninjars/src/fast/dd_stages.rs is stale: run python3 tools/fast/generate_dd_stages.py"
         );
+    }
+
+    /// Non-finite shifts (NaN or infinite components, as overflowing or
+    /// corrupted kinematics give) leave no usable pivot: the projection
+    /// refuses them instead of panicking on an unordered comparison.
+    #[test]
+    fn projection_refuses_non_finite_shifts() {
+        let smat = [0.; 9];
+        for bad in [f64::NAN, f64::INFINITY, -f64::NAN] {
+            for at in 0..3 {
+                let mut v: Vec<RMomD> =
+                    [[1., 0.5, 0.25, 0.], [2., 1., -0.5, 0.25], [3., -1., 0., 1.]]
+                        .iter()
+                        .map(|x| x.map(Dd::from))
+                        .collect();
+                v[at][1] = Dd::from(bad);
+                assert!(!project_light_like(&mut v, &smat, 3, 1e-9), "{bad} at {at}");
+            }
+        }
+        // Subnormal differences: squares underflow, nothing panics.
+        let tiny = f64::from_bits(540635524);
+        let mut v: Vec<RMomD> = [[0.; 4], [tiny, tiny, 0., 0.], [0., tiny, tiny, 0.]]
+            .iter()
+            .map(|x| x.map(Dd::from))
+            .collect();
+        let _ = project_light_like(&mut v, &smat, 3, 1e-9);
     }
 
     /// A light-like leg of binary64 shifts (a `g g > g g g` lane) becomes

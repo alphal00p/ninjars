@@ -32,9 +32,10 @@ use super::geometry::{
 use super::masters::{FastMaster, FastMasters};
 use super::numerator::{FastNumerator, t2_len_le3, t3_len};
 use super::subtractions as subs;
+use super::tensor::{TensorScratch, TensorView};
 use super::{
-    FastInput, FastRefinement, FastRefinementSource, FastResult, FastStatus, Instability,
-    InstabilityTest,
+    FastGroupedInput, FastInput, FastRefinement, FastRefinementSource, FastResult, FastStatus,
+    Instability, InstabilityTest,
 };
 use crate::conditioning::{
     BoxMuConditioning, BoxMuPropagation, box_mu_numerator_ratio, box_mu_refused, box_mu_rounding,
@@ -656,6 +657,45 @@ pub(super) fn fail(
     }
 }
 
+/// [`fail`] for a lane of the kinematic group of the lane that failed last
+/// (the same test at the same cut, bitwise): its record repeated.
+#[cold]
+#[inline(never)]
+pub(super) fn fail_repeat(alive: &mut [bool], status: &mut [FastStatus], lane: usize) {
+    let last = INSTABILITIES.with(|list| list.borrow().last().map(|&(_, i)| i));
+    if alive[lane] {
+        alive[lane] = false;
+        status[lane] = FastStatus::Unstable;
+        if let Some(instability) = last {
+            INSTABILITIES.with(|list| list.borrow_mut().push((lane, instability)));
+        }
+    }
+}
+
+/// Whether lanes `a` and `b` of `input` have bitwise identical kinematics
+/// (shifts, squared masses, invariants and scale).
+#[inline]
+pub(super) fn same_kinematics(input: &FastInput, n: usize, a: usize, b: usize) -> bool {
+    let bits = |x: &f64, y: &f64| x.to_bits() == y.to_bits();
+    let cbits = |x: &C64, y: &C64| bits(&x.re, &y.re) && bits(&x.im, &y.im);
+    bits(&input.scales_squared[a], &input.scales_squared[b])
+        && input.shifts[a * n..(a + 1) * n]
+            .iter()
+            .flatten()
+            .zip(input.shifts[b * n..(b + 1) * n].iter().flatten())
+            .all(|(x, y)| bits(x, y))
+        && input.masses_squared[a * n..(a + 1) * n]
+            .iter()
+            .zip(&input.masses_squared[b * n..(b + 1) * n])
+            .all(|(x, y)| cbits(x, y))
+        && input.s_matrix.is_none_or(|s| {
+            s[a * n * n..(a + 1) * n * n]
+                .iter()
+                .zip(&s[b * n * n..(b + 1) * n * n])
+                .all(|(x, y)| bits(x, y))
+        })
+}
+
 thread_local! {
     /// The quantity and bound of the last failed stability check of this
     /// thread ([`Stability`]), taken by the next [`fail`].
@@ -966,7 +1006,30 @@ pub struct FastAmplitude {
     /// Per bubble row and parent triangle: `[a0.et3, a0.et4, a1.et3, a1.et4]`.
     pairs: Vec<[C64; 4]>,
     masters: [MasterBatch; 5],
+    /// Per-(family, lane, original batch row) retried binary64 master outcomes
+    /// when a group head's master row failed (`!ok`); kept across the
+    /// evaluation so cancellation rescue reads each lane's effective binary64
+    /// masters too. Empty whenever all master rows succeed.
+    master_retries: std::collections::HashMap<(usize, usize, usize), (bool, [[C64; 3]; 4])>,
     staged: Vec<FastResult>,
+    /// Per lane the first lane of its kinematic group: the contiguous lanes
+    /// whose shifts, squared masses, invariants and scale are bitwise those of
+    /// the lane before (e.g. the helicity or colour lanes of one phase-space
+    /// point). A group shares its cut geometry, its stability verdicts and
+    /// its master integrals, computed once for its first lane: every value is
+    /// bitwise what a separate computation per lane gives.
+    head: Vec<usize>,
+    /// Per active lane the first row of each master family of its group
+    /// (boxes, triangles and tadpoles in `integrate`'s collection order).
+    cursor: Vec<[usize; 5]>,
+    /// Per lane and bubble its master rows in the rank-2 and the rank-3
+    /// bubble families (`usize::MAX`: none).
+    bubble_rows: Vec<[usize; 2]>,
+    /// Per lane `sum |terms|` of its finite part, in `integrate`'s order
+    /// (only with [`FastOptions::cancellation_rescue`]).
+    moduli: Vec<f64>,
+    /// The lane-major kinematics of a [`FastGroupedInput`].
+    grouped: Box<GroupedKinematics>,
     /// The engine that replaces this one's stages, present iff
     /// `rank == n + 2` or [`FastOptions::conditioned_cuts`]; it then performs
     /// every evaluation and the fields above stay unused.
@@ -1041,6 +1104,16 @@ pub(super) fn evaluate_conditioned<N: FastNumerator + ?Sized, M: FastMasters + ?
     )
 }
 
+/// The lane-major kinematics of a [`FastGroupedInput`], each point's repeated
+/// for its lanes.
+#[derive(Default)]
+struct GroupedKinematics {
+    shifts: Vec<RMom>,
+    masses: Vec<C64>,
+    scales: Vec<f64>,
+    smat: Vec<f64>,
+}
+
 /// Master batches: D0, C0, rank-2 bubbles, rank-3 bubbles, A0.
 const FAMILIES: [FastMaster; 5] = [
     FastMaster::D0,
@@ -1112,7 +1185,13 @@ impl FastAmplitude {
             uncut: vec![Uncut::default(); n],
             pairs: Vec::new(),
             masters: Default::default(),
+            master_retries: std::collections::HashMap::new(),
             staged: Vec::new(),
+            head: Vec::new(),
+            cursor: Vec::new(),
+            bubble_rows: Vec::new(),
+            moduli: Vec::new(),
+            grouped: Box::default(),
             replacement: None,
         }
     }
@@ -1202,17 +1281,22 @@ impl FastAmplitude {
         let n = self.topo.n;
         if let Some(r) = refinement {
             let lanes = input.lanes;
+            let shift_len = lanes.checked_mul(n).ok_or_else(|| {
+                Error::Unsupported("fast refinement: lanes * n exceeds usize".into())
+            })?;
             let s_len = if input.s_matrix.is_some() {
-                lanes * n * n
+                shift_len.checked_mul(n).ok_or_else(|| {
+                    Error::Unsupported("fast refinement: lanes * n * n exceeds usize".into())
+                })?
             } else {
                 0
             };
             for (name, expected, actual) in [
-                ("fast refinement shifts", lanes * n, r.shifts.len()),
+                ("fast refinement shifts", shift_len, r.shifts.len()),
                 (
                     "fast refinement masses",
-                    lanes * n,
-                    r.masses_squared.map_or(lanes * n, |m| m.len()),
+                    shift_len,
+                    r.masses_squared.map_or(shift_len, |m| m.len()),
                 ),
                 (
                     "fast refinement S-matrix",
@@ -1257,6 +1341,12 @@ impl FastAmplitude {
                 "separate UV/IR poles require scaleless-bubble coefficients; use the generic reduction engine".into(),
             ));
         }
+        if self.options.cancellation_rescue && numerator.shares_kinematics() {
+            return Err(Error::Unsupported(
+                "shared-kinematics numerator contraction cannot be combined with cancellation_rescue"
+                    .into(),
+            ));
+        }
 
         if let Some(replacement) = self.replacement.as_deref_mut() {
             // Both entries are cold and never inlined.
@@ -1278,6 +1368,168 @@ impl FastAmplitude {
         self.rescue_after(input, numerator, masters, refinement, results, statuses)
     }
 
+    /// [`Self::evaluate_refined_with`] for lanes grouped by kinematic point
+    /// ([`FastGroupedInput`]); `refinement`, `numerator`, `results` and
+    /// `statuses` are per lane. Each point's lanes share its cut geometry,
+    /// stability verdicts and master integrals (requested once per point),
+    /// as every evaluation shares them between consecutive lanes of bitwise
+    /// identical kinematics: the values are bitwise those of
+    /// [`Self::evaluate_refined_with`] on the points repeated per lane.
+    ///
+    /// Every shape (`row_lane_offsets`, the kinematics, `results` and
+    /// `statuses`) is validated before any workspace is sized; a malformed
+    /// call returns `Err` with the thread's instability and rescue records
+    /// cleared, as [`Self::evaluate`] does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_grouped<N: FastNumerator + ?Sized, M: FastMasters + ?Sized>(
+        &mut self,
+        input: &FastGroupedInput,
+        refinement: Option<&dyn FastRefinementSource>,
+        numerator: &mut N,
+        masters: &mut M,
+        results: &mut [FastResult],
+        statuses: &mut [FastStatus],
+    ) -> Result<()> {
+        clear_instabilities();
+        RESCUES.with(|r| r.borrow_mut().clear());
+        let lanes = self.check_grouped(input, results.len(), statuses.len())?;
+        if self.options.cancellation_rescue && numerator.shares_kinematics() {
+            return Err(Error::Unsupported(
+                "shared-kinematics numerator contraction cannot be combined with cancellation_rescue"
+                    .into(),
+            ));
+        }
+        let n = self.topo.n;
+        let offsets = input.row_lane_offsets;
+        let rows = input.rows();
+        let mut k = std::mem::take(&mut *self.grouped);
+        k.shifts.clear();
+        k.masses.clear();
+        k.scales.clear();
+        k.smat.clear();
+        for row in 0..rows {
+            for _ in offsets[row]..offsets[row + 1] {
+                k.shifts
+                    .extend_from_slice(&input.shifts[row * n..(row + 1) * n]);
+                k.masses
+                    .extend_from_slice(&input.masses_squared[row * n..(row + 1) * n]);
+                k.scales.push(input.scales_squared[row]);
+                if let Some(s) = input.s_matrix {
+                    k.smat.extend_from_slice(&s[row * n * n..(row + 1) * n * n]);
+                }
+            }
+        }
+        let expanded = FastInput {
+            lanes,
+            shifts: &k.shifts,
+            masses_squared: &k.masses,
+            scales_squared: &k.scales,
+            s_matrix: input.s_matrix.map(|_| k.smat.as_slice()),
+        };
+        let outcome = self
+            .evaluate_refined_with(&expanded, refinement, numerator, masters, results, statuses);
+        *self.grouped = k;
+        outcome
+    }
+
+    /// The shapes of a [`FastGroupedInput`] call and its number of lanes:
+    /// `row_lane_offsets` non-empty, from 0 and non-decreasing, the
+    /// kinematics `rows` points long, `results` and `statuses` one per lane.
+    fn check_grouped(
+        &self,
+        input: &FastGroupedInput,
+        results: usize,
+        statuses: usize,
+    ) -> Result<usize> {
+        let n = self.topo.n;
+        let offsets = input.row_lane_offsets;
+        if offsets.first() != Some(&0) || offsets.windows(2).any(|w| w[1] < w[0]) {
+            return Err(Error::Unsupported(
+                "grouped fast input: row_lane_offsets must be non-decreasing from 0".into(),
+            ));
+        }
+        let rows = input.rows();
+        let lanes = input.lanes();
+        let per_row = |name: &'static str, width: usize| -> Result<usize> {
+            rows.checked_mul(width).ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "grouped fast input: the {name} length exceeds usize"
+                ))
+            })
+        };
+        let (shifts, smat) = (per_row("shifts", n)?, per_row("S-matrix", n * n)?);
+        for (name, expected, actual) in [
+            ("grouped fast shifts", shifts, input.shifts.len()),
+            ("grouped fast masses", shifts, input.masses_squared.len()),
+            ("grouped fast scales", rows, input.scales_squared.len()),
+            (
+                "grouped fast S-matrix",
+                smat,
+                input.s_matrix.map_or(smat, |s| s.len()),
+            ),
+            ("grouped fast results", lanes, results),
+            ("grouped fast statuses", lanes, statuses),
+        ] {
+            if expected != actual {
+                return Err(Error::Shape {
+                    name,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        Ok(lanes)
+    }
+
+    /// [`Self::evaluate_grouped`] with the tensor numerator of the lane-major
+    /// `coefficients` (`ncoeff(rank)` per lane, borrowed: [`TensorView`]).
+    /// `scratch` holds the numerator's workspaces between calls (only
+    /// allocations: every call starts from the settings below).
+    ///
+    /// Unchecked (without [`FastOptions::cancellation_rescue`]), the lanes of
+    /// one kinematic point are contracted with the point's shared monomial
+    /// jets ([`TensorNumerator::set_shared_kinematics`]): values agree with
+    /// [`Self::evaluate_grouped`] on an owned [`TensorNumerator`] to rounding,
+    /// not bitwise, and a cancellation between numerator terms can be
+    /// resolved differently. Checked (with the rescue), every lane is swept
+    /// on its own, bitwise as with an owned numerator, so the cancellation
+    /// trigger sees exactly the binary64 reduction it was designed for.
+    ///
+    /// The view keeps the engine's declared rank (see [`TensorView`]): at a
+    /// declared rank n+2 every lane is reduced at rank n+2, also a lane whose
+    /// coefficients above rank n+1 vanish, which an owned numerator reduces
+    /// at its effective rank (with the rescue there); its values and statuses
+    /// can then differ. Pass the coefficients of the effective rank to an
+    /// engine of that rank to reduce such lanes there.
+    ///
+    /// [`TensorNumerator`]: super::TensorNumerator
+    /// [`TensorNumerator::set_shared_kinematics`]: super::TensorNumerator::set_shared_kinematics
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_grouped_tensor<M: FastMasters + ?Sized>(
+        &mut self,
+        input: &FastGroupedInput,
+        refinement: Option<&dyn FastRefinementSource>,
+        coefficients: &[C64],
+        scratch: &mut TensorScratch,
+        masters: &mut M,
+        results: &mut [FastResult],
+        statuses: &mut [FastStatus],
+    ) -> Result<()> {
+        clear_instabilities();
+        RESCUES.with(|r| r.borrow_mut().clear());
+        self.check_grouped(input, results.len(), statuses.len())?;
+        let mut numerator = TensorView::new(self.topo.rank, input.lanes(), coefficients, scratch)?;
+        numerator.set_shared_kinematics(!self.options.cancellation_rescue);
+        self.evaluate_grouped(
+            input,
+            refinement,
+            &mut numerator,
+            masters,
+            results,
+            statuses,
+        )
+    }
+
     /// [`Self::evaluate`] for the rank <= n+1 engines that `declared_rank.rs`
     /// builds for the lanes of a declared rank n+2 that it reduces at a lower
     /// rank: through the [`ConditionedEngine`] if the engine has one
@@ -1294,6 +1546,12 @@ impl FastAmplitude {
         results: &mut [FastResult],
         statuses: &mut [FastStatus],
     ) -> Result<()> {
+        if self.options.cancellation_rescue && numerator.shares_kinematics() {
+            return Err(Error::Unsupported(
+                "shared-kinematics numerator contraction cannot be combined with cancellation_rescue"
+                    .into(),
+            ));
+        }
         match self.replacement.as_deref_mut() {
             None => {
                 self.evaluate_up_to_n1(input, numerator, masters, results, statuses)?;
@@ -1395,10 +1653,30 @@ impl FastAmplitude {
         self.active.clear();
         self.active.extend(0..lanes);
         self.staged.resize(lanes, FastResult::default());
+        self.head.clear();
+        for lane in 0..lanes {
+            let head = if lane > 0 && same_kinematics(input, n, lane - 1, lane) {
+                self.head[lane - 1]
+            } else {
+                lane
+            };
+            self.head.push(head);
+        }
         self.smat.resize(lanes * n * n, 0.);
         self.bounds.resize(lanes, (0., 0.));
         self.vsq.resize(lanes * n, 0.);
         for lane in 0..lanes {
+            // A lane of a kinematic group takes its first lane's squared
+            // shifts, bounds and invariants: bitwise identical inputs, so
+            // bitwise the values it would compute.
+            let head = self.head[lane];
+            if head != lane {
+                self.vsq.copy_within(head * n..(head + 1) * n, lane * n);
+                self.bounds[lane] = self.bounds[head];
+                self.smat
+                    .copy_within(head * n * n..(head + 1) * n * n, lane * n * n);
+                continue;
+            }
             let v = &input.shifts[lane * n..(lane + 1) * n];
             for i in 0..n {
                 self.vsq[lane * n + i] = mp2(&v[i]);
@@ -1459,8 +1737,28 @@ impl FastAmplitude {
             let [c1, c2, c3, c4] = p;
             self.box_rows.clear();
             self.calls.clear();
+            // The geometry of the last group (its row, `None`: failed).
+            let (mut shared_head, mut shared_row) = (usize::MAX, None::<usize>);
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
+                if self.head[lane] == shared_head {
+                    let Some(r) = shared_row else {
+                        fail_repeat(&mut self.alive, &mut self.lane_status, lane);
+                        continue;
+                    };
+                    let row = BoxRow {
+                        lane,
+                        ..self.box_rows[r]
+                    };
+                    if self.options.cancellation_rescue {
+                        self.box_lambda[b * lanes + lane] =
+                            self.box_lambda[b * lanes + self.box_rows[r].lane];
+                    }
+                    self.box_rows.push(row);
+                    shared_row = Some(self.box_rows.len() - 1);
+                    continue;
+                }
+                (shared_head, shared_row) = (self.head[lane], None);
                 let v = &input.shifts[lane * n..(lane + 1) * n];
                 let m = &input.masses_squared[lane * n..(lane + 1) * n];
                 let k0 = sub(&v[c2], &v[c1]);
@@ -1511,14 +1809,33 @@ impl FastAmplitude {
                     }
                 }
                 self.box_rows.push(BoxRow { lane, vort, q, mid });
-                for qq in q {
-                    self.calls.lanes.push(lane);
-                    self.calls.v0.push(qq);
-                    self.calls.scalar.push(C64::ZERO);
-                }
+                shared_row = Some(self.box_rows.len() - 1);
             }
             if self.box_rows.is_empty() {
                 continue;
+            }
+            // Both solutions of every row: row by row (Ninja's order), or
+            // solution by solution for a numerator that contracts the
+            // consecutive lanes of one kinematic point together.
+            let rows = self.box_rows.len();
+            let by_solution = num.shares_kinematics();
+            let at = |r: usize, s: usize| if by_solution { s * rows + r } else { 2 * r + s };
+            if by_solution {
+                for s in 0..2 {
+                    for row in &self.box_rows {
+                        self.calls.lanes.push(row.lane);
+                        self.calls.v0.push(row.q[s]);
+                        self.calls.scalar.push(C64::ZERO);
+                    }
+                }
+            } else {
+                for row in &self.box_rows {
+                    for qq in row.q {
+                        self.calls.lanes.push(row.lane);
+                        self.calls.v0.push(qq);
+                        self.calls.scalar.push(C64::ZERO);
+                    }
+                }
             }
             self.calls.prepare_out(1);
             num.evaluate(
@@ -1530,7 +1847,7 @@ impl FastAmplitude {
             )?;
             let cp = &self.topo.box_complements[b * (n - 4)..(b + 1) * (n - 4)];
             let mut keep = 0;
-            for r in 0..self.box_rows.len() {
+            for r in 0..rows {
                 let row = self.box_rows[r];
                 let lane = row.lane;
                 let v = &input.shifts[lane * n..(lane + 1) * n];
@@ -1557,7 +1874,7 @@ impl FastAmplitude {
                         stable = false;
                         break;
                     }
-                    values[s] = self.calls.out[2 * r + s] / d;
+                    values[s] = self.calls.out[at(r, s)] / d;
                 }
                 if !stable {
                     fail(
@@ -1797,8 +2114,24 @@ impl FastAmplitude {
             let p = self.topo.triangles[t];
             let [c1, c2, c3] = p;
             self.tri_rows.clear();
+            // The geometry of the last group (its row, `None`: failed).
+            let (mut shared_head, mut shared_row) = (usize::MAX, None::<usize>);
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
+                if self.head[lane] == shared_head {
+                    let Some(r) = shared_row else {
+                        fail_repeat(&mut self.alive, &mut self.lane_status, lane);
+                        continue;
+                    };
+                    let row = TriangleRow {
+                        lane,
+                        ..self.tri_rows[r]
+                    };
+                    self.tri_rows.push(row);
+                    shared_row = Some(self.tri_rows.len() - 1);
+                    continue;
+                }
+                (shared_head, shared_row) = (self.head[lane], None);
                 let v = &input.shifts[lane * n..(lane + 1) * n];
                 let m = &input.masses_squared[lane * n..(lane + 1) * n];
                 let k0 = sub(&v[c2], &v[c1]);
@@ -1823,6 +2156,7 @@ impl FastAmplitude {
                     param,
                     e34: e.mp34(),
                 });
+                shared_row = Some(self.tri_rows.len() - 1);
             }
             if self.tri_rows.is_empty() {
                 continue;
@@ -2007,6 +2341,8 @@ impl FastAmplitude {
             let [c1, c2] = p;
             self.bub_rows.clear();
             self.calls.clear();
+            // The row of the last group's geometry.
+            let (mut shared_head, mut shared_row) = (usize::MAX, usize::MAX);
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
                 let v = &input.shifts[lane * n..(lane + 1) * n];
@@ -2017,6 +2353,22 @@ impl FastAmplitude {
                 if is_zero(m[c1]) && is_zero(m[c2]) && s.abs() < eps {
                     continue;
                 }
+                if self.head[lane] == shared_head {
+                    let r = shared_row;
+                    self.calls.lanes.push(lane);
+                    self.calls.v0.push(self.calls.v0[r]);
+                    self.calls.v1.push(self.calls.v1[r]);
+                    self.calls.v2.push(self.calls.v2[r]);
+                    self.calls.v3.push(self.calls.v3[r]);
+                    self.calls.params.push(self.calls.params[r]);
+                    self.bub_rows.push(BubbleRow {
+                        lane,
+                        ..self.bub_rows[r]
+                    });
+                    shared_row = self.bub_rows.len() - 1;
+                    continue;
+                }
+                (shared_head, shared_row) = (self.head[lane], self.bub_rows.len());
                 let k = sub(&v[c1], &v[c2]);
                 let e = Basis::from_single(&k, eps);
                 let (b0, b1, param) = bubble_solution(&k, &e, m[c1], m[c2]);
@@ -2538,12 +2890,31 @@ impl FastAmplitude {
         for batch in &mut self.masters {
             batch.args.clear();
         }
-        // Collect requests lane-major in Ninja's contraction order.
-        for &lane in &self.active {
+        let nb = self.topo.bubbles.len();
+        let moduli = self.options.cancellation_rescue;
+        self.cursor.resize(lanes, [0; 5]);
+        if any_bub {
+            self.bubble_rows.resize(lanes * nb, [usize::MAX; 2]);
+        }
+        if moduli {
+            self.moduli.resize(lanes, 0.);
+        }
+        // Collect requests group-major in Ninja's contraction order: the
+        // first lane of each kinematic group requests its masters, which its
+        // group shares (bitwise the values of separate requests).
+        let mut ai = 0;
+        while ai < self.active.len() {
+            let lane = self.active[ai];
+            let mut aj = ai + 1;
+            while aj < self.active.len() && self.head[self.active[aj]] == self.head[lane] {
+                aj += 1;
+            }
             let m = &input.masses_squared[lane * n..(lane + 1) * n];
             let s = &self.smat[lane * n * n..(lane + 1) * n * n];
             let mu2 = C64::real(input.scales_squared[lane]);
             let sm = |i: usize, j: usize| C64::real(s[i * n + j]);
+            let cursor: [usize; 5] =
+                std::array::from_fn(|f| self.masters[f].args.len() / FAMILIES[f].arity());
             if any_box {
                 let args = &mut self.masters[0].args;
                 for &[i1, i2, i3, i4] in &self.topo.boxes {
@@ -2583,14 +2954,28 @@ impl FastAmplitude {
                     if is_zero(m[i1]) && is_zero(m[i2]) && k.abs() < eps {
                         continue;
                     }
-                    let family = if x1 && self.rank3_bubble(b, lane, v) {
-                        3
-                    } else {
-                        2
-                    };
-                    self.masters[family]
-                        .args
-                        .extend_from_slice(&[C64::real(k), m[i1], m[i2], mu2]);
+                    // The rank-3 integral is chosen per lane (from its
+                    // coefficients): the group requests each family any of
+                    // its lanes takes.
+                    let (mut rank2, mut rank3) = (false, false);
+                    for &l in &self.active[ai..aj] {
+                        if x1 && self.rank3_bubble(b, l, v) {
+                            rank3 = true;
+                        } else {
+                            rank2 = true;
+                        }
+                    }
+                    let mut rows = [usize::MAX; 2];
+                    for (slot, wanted) in [rank2, rank3].into_iter().enumerate() {
+                        if wanted {
+                            let args = &mut self.masters[2 + slot].args;
+                            rows[slot] = args.len() / 4;
+                            args.extend_from_slice(&[C64::real(k), m[i1], m[i2], mu2]);
+                        }
+                    }
+                    for &l in &self.active[ai..aj] {
+                        self.bubble_rows[l * nb + b] = rows;
+                    }
                 }
             }
             if any_tad {
@@ -2600,41 +2985,132 @@ impl FastAmplitude {
                     }
                 }
             }
+            for &l in &self.active[ai..aj] {
+                self.cursor[l] = cursor;
+            }
+            ai = aj;
         }
+        self.master_retries.clear();
         for (batch, family) in self.masters.iter_mut().zip(FAMILIES) {
             batch.run(family, masters)?;
         }
+        // Only successful master rows are shared across a kinematic group: a
+        // failed row belongs to the first active lane that requested it, and
+        // every subsequent lane in its group retries the provider on its own so
+        // transient failures stay lane-local.
+        if self.masters.iter().any(|b| b.ok.iter().any(|&ok| !ok)) {
+            let mut claimed: [Vec<bool>; 5] =
+                std::array::from_fn(|f| vec![false; self.masters[f].ok.len()]);
+            let mut retry_args: [Vec<C64>; 5] = Default::default();
+            let mut retry_keys: [Vec<(usize, usize)>; 5] = Default::default();
+            for &lane in &self.active {
+                let v = &input.shifts[lane * n..(lane + 1) * n];
+                let m = &input.masses_squared[lane * n..(lane + 1) * n];
+                let s = &self.smat[lane * n * n..(lane + 1) * n * n];
+                let mut cursor = self.cursor[lane];
+                let mut queue = |f: usize, row: usize| {
+                    if !self.masters[f].ok[row] {
+                        if !claimed[f][row] {
+                            claimed[f][row] = true;
+                        } else {
+                            let arity = FAMILIES[f].arity();
+                            retry_args[f].extend_from_slice(
+                                &self.masters[f].args[row * arity..(row + 1) * arity],
+                            );
+                            retry_keys[f].push((lane, row));
+                        }
+                    }
+                };
+                if any_box {
+                    for _ in 0..self.topo.boxes.len() {
+                        let row = cursor[0];
+                        cursor[0] += 1;
+                        queue(0, row);
+                    }
+                }
+                if any_tri {
+                    for _ in 0..self.topo.triangles.len() {
+                        let row = cursor[1];
+                        cursor[1] += 1;
+                        queue(1, row);
+                    }
+                }
+                if any_bub {
+                    for (b, &[i1, i2]) in self.topo.bubbles.iter().enumerate() {
+                        let k = s[i2 * n + i1];
+                        if is_zero(m[i1]) && is_zero(m[i2]) && k.abs() < eps {
+                            continue;
+                        }
+                        let rank3 = x1 && self.rank3_bubble(b, lane, v);
+                        let family = if rank3 { 3 } else { 2 };
+                        let row = self.bubble_rows[lane * nb + b][usize::from(rank3)];
+                        queue(family, row);
+                    }
+                }
+                if any_tad {
+                    for i in 0..n {
+                        if is_zero(m[i]) {
+                            continue;
+                        }
+                        let row = cursor[4];
+                        cursor[4] += 1;
+                        queue(4, row);
+                    }
+                }
+            }
+            for (f, &family) in FAMILIES.iter().enumerate() {
+                let rows = retry_keys[f].len();
+                if rows == 0 {
+                    continue;
+                }
+                let width = family.outputs();
+                let mut out = vec![[C64::ZERO; 3]; rows * width];
+                let mut ok = vec![false; rows];
+                masters.evaluate(family, &retry_args[f], &mut out, &mut ok)?;
+                for (idx, &(lane, orig_row)) in retry_keys[f].iter().enumerate() {
+                    let mut vals = [[C64::ZERO; 3]; 4];
+                    vals[..width].copy_from_slice(&out[idx * width..(idx + 1) * width]);
+                    self.master_retries.insert((f, lane, orig_row), (ok[idx], vals));
+                }
+            }
+        }
         // Contract in original Ninja's order.
-        let mut cursor = [0usize; 5];
         for ai in 0..self.active.len() {
             let lane = self.active[ai];
             let v = &input.shifts[lane * n..(lane + 1) * n];
             let m = &input.masses_squared[lane * n..(lane + 1) * n];
             let s = &self.smat[lane * n * n..(lane + 1) * n * n];
+            let mut cursor = self.cursor[lane];
             let mut ok = true;
             let mut res = [C64::ZERO; 3];
             let mut rational = C64::ZERO;
+            // `sum |terms|` (`FastOptions::cancellation_rescue`), term by term
+            // as the contraction forms them.
+            let mut sum = 0.;
             if any_box {
-                let batch = &self.masters[0];
                 for b in 0..self.topo.boxes.len() {
                     let row = cursor[0];
                     cursor[0] += 1;
-                    ok &= batch.ok[row];
-                    let integral = &batch.out[row];
+                    let (row_ok, out) = self.master_row(0, lane, row);
+                    let integral = &out[0];
+                    ok &= row_ok;
                     let [c0, c4] = self.box_c[b * lanes + lane];
                     for k in 0..3 {
                         res[k] += c0 * integral[k];
                     }
                     rational += -c4 / 6.;
+                    if moduli {
+                        sum += (c0 * integral[0]).abs() + c4.abs() / 6.;
+                    }
                 }
             }
             if any_tri {
-                let batch = &self.masters[1];
                 for (t, &[i1, i2, i3]) in self.topo.triangles.iter().enumerate() {
                     let row = cursor[1];
                     cursor[1] += 1;
-                    ok &= batch.ok[row];
-                    let integral = &batch.out[row];
+                    let (row_ok, out) = self.master_row(1, lane, row);
+                    let integral = &out[0];
+                    ok &= row_ok;
                     let c = &self.tri[t * lanes + lane].c;
                     for k in 0..3 {
                         res[k] += c[0] * integral[k];
@@ -2646,6 +3122,16 @@ impl FastAmplitude {
                                 / 6.;
                     } else {
                         rational += c[7] * 0.5;
+                    }
+                    if moduli {
+                        sum += (c[0] * integral[0]).abs() + c[7].abs() * 0.5;
+                        if x1 {
+                            let (pji, pjk, pki) = (s[i2 * n + i1], s[i3 * n + i2], s[i1 * n + i3]);
+                            sum += (c[14]
+                                * (C64::real(0.25 * (pjk + pji + pki)) - m[i1] - m[i2] - m[i3]))
+                                .abs()
+                                / 6.;
+                        }
                     }
                 }
             }
@@ -2659,12 +3145,10 @@ impl FastAmplitude {
                     let c = &data.c;
                     let ke2 = mp_rr(&sub(&v[i2], &v[i1]), &data.e2);
                     let rank3 = x1 && self.rank3_bubble(b, lane, v);
-                    let (family, width) = if rank3 { (3, 4) } else { (2, 3) };
-                    let row = cursor[family];
-                    cursor[family] += 1;
-                    let batch = &self.masters[family];
-                    ok &= batch.ok[row];
-                    let out = &batch.out[row * width..(row + 1) * width];
+                    let family = if rank3 { 3 } else { 2 };
+                    let row = self.bubble_rows[lane * nb + b][usize::from(rank3)];
+                    let (row_ok, out) = self.master_row(family, lane, row);
+                    ok &= row_ok;
                     let b06 = -(C64::real(k) - (m[i1] + m[i2]) * 3.) / 6.;
                     let c1 = c[1] * ke2;
                     let c2 = c[2] * ke2 * ke2;
@@ -2687,18 +3171,31 @@ impl FastAmplitude {
                     } else {
                         rational += b06 * c[9];
                     }
+                    if moduli {
+                        sum += (c[0] * out[0][0]).abs()
+                            + (c[1] * ke2 * out[1][0]).abs()
+                            + (c[2] * ke2 * ke2 * out[2][0]).abs()
+                            + (b06 * c[9]).abs();
+                        if rank3 {
+                            sum += (c[13] * ke2 * ke2 * ke2 * out[3][0]).abs();
+                        }
+                        if x1 {
+                            sum += ((C64::real(k) - m[i1] * 2. - m[i2] * 4.) * ke2 * c[10]).abs()
+                                / 12.;
+                        }
+                    }
                 }
             }
             if any_tad {
-                let batch = &self.masters[4];
                 for i in 0..n {
                     if is_zero(m[i]) {
                         continue;
                     }
                     let row = cursor[4];
                     cursor[4] += 1;
-                    ok &= batch.ok[row];
-                    let integral = &batch.out[row];
+                    let (row_ok, out) = self.master_row(4, lane, row);
+                    let integral = &out[0];
+                    ok &= row_ok;
                     let data = &self.tad[i * lanes + lane];
                     if x1 {
                         let c0 = data.c0 + m[i] * (data.e34 * 0.25) * data.c15;
@@ -2706,12 +3203,23 @@ impl FastAmplitude {
                             res[k] += c0 * integral[k];
                         }
                         rational += (data.c14 + data.c15 * (data.e34 * 0.25)) * m[i] * m[i] * 0.5;
+                        if moduli {
+                            sum += (c0 * integral[0]).abs()
+                                + ((data.c14 + data.c15 * (data.e34 * 0.25)) * m[i] * m[i] * 0.5)
+                                    .abs();
+                        }
                     } else {
                         for k in 0..3 {
                             res[k] += data.c0 * integral[k];
                         }
+                        if moduli {
+                            sum += (data.c0 * integral[0]).abs();
+                        }
                     }
                 }
+            }
+            if moduli {
+                self.moduli[lane] = sum;
             }
             if !ok {
                 self.lane_status[lane] = FastStatus::MasterFailed;
@@ -2901,56 +3409,164 @@ pub fn take_rescued_lanes() -> u64 {
 #[derive(Clone, Copy, Default)]
 struct Cursor([usize; 5]);
 
-impl FastAmplitude {
-    /// The cursor of every active lane in `integrate`'s collection order.
-    fn master_cursors(&self, input: &FastInput) -> Vec<(usize, Cursor)> {
-        let n = self.topo.n;
-        let x1 = self.topo.x1();
-        let eps = self.options.infrared_eps;
-        let (any_box, any_tri, any_bub, any_tad) = (
-            self.any_box(),
-            self.any_triangle(),
-            self.any_bubble(),
-            self.any_tadpole(),
-        );
-        let mut cursor = [0usize; 5];
-        let mut out = Vec::with_capacity(self.active.len());
-        for &lane in &self.active {
-            out.push((lane, Cursor(cursor)));
-            let m = &input.masses_squared[lane * n..(lane + 1) * n];
-            let s = &self.smat[lane * n * n..(lane + 1) * n * n];
-            let v = &input.shifts[lane * n..(lane + 1) * n];
-            if any_box {
-                cursor[0] += self.topo.boxes.len();
+/// A double-double master request: its family and the bits of its
+/// arguments (at most eleven).
+type RescueKey = (FastMaster, [u64; 44]);
+
+fn rescue_key(family: FastMaster, args: &[super::dd::Cd]) -> RescueKey {
+    let mut bits = [0u64; 44];
+    for (i, z) in args.iter().enumerate() {
+        bits[4 * i..4 * i + 4].copy_from_slice(&[
+            z.re.hi.to_bits(),
+            z.re.lo.to_bits(),
+            z.im.hi.to_bits(),
+            z.im.lo.to_bits(),
+        ]);
+    }
+    (family, bits)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: form every lane's double-double Källén term (no screen).
+    pub(super) static KALLEN_SCREEN_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The triangles' Källén term of the rescue trigger, `max 2^-53 / δ²`
+/// (`rescue_cancelling_lanes`), for one kinematic group at a time.
+#[derive(Default)]
+struct KallenScreen {
+    head: Option<usize>,
+    /// An upper bound of the term from binary64 Källén functions
+    /// (infinite when one of them is too small to bound the term).
+    bound: f64,
+    /// The term from the double-double Källén functions, once formed.
+    exact: Option<f64>,
+}
+
+impl KallenScreen {
+    /// The normalised Källén functions in binary64 at or above this size
+    /// bound the double-double term (their rounding error, at most about
+    /// `40 ε`, is then below `1e-10` of them).
+    const SCREEN: f64 = 1e-4;
+    /// The screen's range: a triangle whose largest invariant lies outside
+    /// `[TINY, HUGE]`, or with a nonzero invariant below `NONZERO`, takes the
+    /// double-double term directly. Inside it both normalisations `x / max`
+    /// are accurate to far below the screen's `1e-8` margin: binary64
+    /// rounds each correctly (an underflowing quotient is off by at most
+    /// `2^-1074`), and the double-double division's remainder `x - q max`
+    /// is formed without underflow down to `|x| ~ 2^-969` (beneath it its
+    /// error, at most `2^-1074 / max < 2^-150`, is negligible beside a
+    /// screened `λ >= 1e-4`). Below `TINY` the double-double remainders
+    /// underflow at the size of the invariants themselves (e.g. subnormal
+    /// ones), so its term, which the trigger has always formed, can differ
+    /// from the exact one by far more than the margin.
+    const TINY: f64 = 1e-250;
+    const HUGE: f64 = 1e250;
+    const NONZERO: f64 = 1e-280;
+
+    /// Whether the binary64 screen bounds the double-double term of the
+    /// triangle with invariants `v` (else it is formed in double-double).
+    fn in_range(v: &[f64; 3]) -> bool {
+        let big = v.iter().fold(0_f64, |a, x| a.max(x.abs()));
+        v.iter()
+            .all(|x| x.is_finite() && (*x == 0. || x.abs() >= Self::NONZERO))
+            && (big == 0. || (Self::TINY..=Self::HUGE).contains(&big))
+    }
+
+    /// Take up `lane`'s group (nothing to do for the group taken last).
+    fn measure(&mut self, amp: &FastAmplitude, lane: usize, unit: f64) {
+        let head = amp.head[lane];
+        if self.head == Some(head) {
+            return;
+        }
+        *self = Self {
+            head: Some(head),
+            bound: 0.,
+            exact: None,
+        };
+        #[cfg(test)]
+        if KALLEN_SCREEN_OFF.get() {
+            self.bound = f64::INFINITY;
+            return;
+        }
+        let n = amp.topo.n;
+        let s = &amp.smat[lane * n * n..(lane + 1) * n * n];
+        for &[i1, i2, i3] in &amp.topo.triangles {
+            let mut v = [s[i2 * n + i1], s[i3 * n + i2], s[i1 * n + i3]];
+            if !Self::in_range(&v) {
+                self.bound = f64::INFINITY;
+                break;
             }
-            if any_tri {
-                cursor[1] += self.topo.triangles.len();
-            }
-            if any_bub {
-                for (b, &[i1, i2]) in self.topo.bubbles.iter().enumerate() {
-                    let k = s[i2 * n + i1];
-                    if is_zero(m[i1]) && is_zero(m[i2]) && k.abs() < eps {
-                        continue;
-                    }
-                    let family = if x1 && self.rank3_bubble(b, lane, v) {
-                        3
-                    } else {
-                        2
-                    };
-                    cursor[family] += 1;
+            v.sort_by(|x, y| y.abs().total_cmp(&x.abs()));
+            let big = v[0].abs();
+            // `kallen_delta`'s δ = 1 (an exact term `unit`).
+            let term = if big == 0. || !big.is_finite() {
+                unit
+            } else {
+                let [a, b, c] = v.map(|x| x / big);
+                let lambda = ((a - b) * (a - b) - c * ((a + b) * 2. - c)).abs();
+                if lambda.is_nan() || lambda < Self::SCREEN {
+                    f64::INFINITY
+                } else {
+                    unit / lambda.min(1.) * (1. + 1e-8)
                 }
-            }
-            if any_tad {
-                cursor[4] += (0..n).filter(|&i| !is_zero(m[i])).count();
+            };
+            self.bound = self.bound.max(term);
+            if self.bound == f64::INFINITY {
+                break;
             }
         }
-        out
+    }
+
+    /// The term itself, in double-double (`super::dd::kallen_delta`), as
+    /// the trigger has always formed it.
+    fn exact(&mut self, amp: &FastAmplitude, lane: usize, unit: f64) -> f64 {
+        if let Some(x) = self.exact {
+            return x;
+        }
+        let n = amp.topo.n;
+        let s = &amp.smat[lane * n * n..(lane + 1) * n * n];
+        let mut term = 0f64;
+        for &[i1, i2, i3] in &amp.topo.triangles {
+            let [a, b, c] =
+                [s[i2 * n + i1], s[i3 * n + i2], s[i1 * n + i3]].map(super::dd::Dd::from);
+            let delta = super::dd::kallen_delta(a, b, c);
+            term = term.max(unit / (delta * delta));
+        }
+        self.exact = Some(term);
+        term
+    }
+}
+
+impl FastAmplitude {
+    /// The sum of the term moduli `integrate` formed on the fly for `lane`.
+    #[cfg(test)]
+    pub(super) fn moduli(&self, lane: usize) -> f64 {
+        self.moduli[lane]
     }
 
     /// The moduli of the finite parts of one lane's integrated terms, in
     /// `integrate`'s order: `|c M|` per coefficient and master, the bubble
-    /// tensor terms one by one, and every rational term.
-    fn term_moduli(&self, input: &FastInput, lane: usize, cursor: Cursor) -> f64 {
+    /// tensor terms one by one, and every rational term. The reference of
+    /// the sum `integrate` forms on the fly ([`Self::moduli`]).
+    /// Effective binary64 master row for `(family, lane, row)`: returns the
+    /// lane-local retried outcome when present, else the shared group batch row.
+    #[inline]
+    fn master_row(&self, family: usize, lane: usize, row: usize) -> (bool, &[[C64; 3]]) {
+        let width = FAMILIES[family].outputs();
+        if !self.master_retries.is_empty() {
+            if let Some(&(ok, ref out)) = self.master_retries.get(&(family, lane, row)) {
+                return (ok, &out[..width]);
+            }
+        }
+        let batch = &self.masters[family];
+        (batch.ok[row], &batch.out[row * width..(row + 1) * width])
+    }
+
+    #[cfg(test)]
+    pub(super) fn term_moduli(&self, input: &FastInput, lane: usize) -> f64 {
+        let cursor = Cursor(self.cursor[lane]);
         let n = self.topo.n;
         let lanes = self.lanes;
         let x1 = self.topo.x1();
@@ -2963,14 +3579,14 @@ impl FastAmplitude {
         if self.any_box() {
             for b in 0..self.topo.boxes.len() {
                 let [c0, c4] = self.box_c[b * lanes + lane];
-                sum += (c0 * self.masters[0].out[cursor[0]][0]).abs() + c4.abs() / 6.;
+                sum += (c0 * self.master_row(0, lane, cursor[0]).1[0][0]).abs() + c4.abs() / 6.;
                 cursor[0] += 1;
             }
         }
         if self.any_triangle() {
             for (t, &[i1, i2, i3]) in self.topo.triangles.iter().enumerate() {
                 let c = &self.tri[t * lanes + lane].c;
-                sum += (c[0] * self.masters[1].out[cursor[1]][0]).abs() + c[7].abs() * 0.5;
+                sum += (c[0] * self.master_row(1, lane, cursor[1]).1[0][0]).abs() + c[7].abs() * 0.5;
                 if x1 {
                     let (pji, pjk, pki) = (s[i2 * n + i1], s[i3 * n + i2], s[i1 * n + i3]);
                     sum += (c[14] * (C64::real(0.25 * (pjk + pji + pki)) - m[i1] - m[i2] - m[i3]))
@@ -2990,10 +3606,9 @@ impl FastAmplitude {
                 let c = &data.c;
                 let ke2 = mp_rr(&sub(&v[i2], &v[i1]), &data.e2);
                 let rank3 = x1 && self.rank3_bubble(b, lane, v);
-                let (family, width) = if rank3 { (3, 4) } else { (2, 3) };
-                let out =
-                    &self.masters[family].out[cursor[family] * width..(cursor[family] + 1) * width];
-                cursor[family] += 1;
+                let family = if rank3 { 3 } else { 2 };
+                let row = self.bubble_rows[lane * self.topo.bubbles.len() + b][usize::from(rank3)];
+                let out = self.master_row(family, lane, row).1;
                 let b06 = -(C64::real(k) - (m[i1] + m[i2]) * 3.) / 6.;
                 sum += (c[0] * out[0][0]).abs()
                     + (c[1] * ke2 * out[1][0]).abs()
@@ -3012,7 +3627,7 @@ impl FastAmplitude {
                 if is_zero(m[i]) {
                     continue;
                 }
-                let integral = &self.masters[4].out[cursor[4]];
+                let integral = &self.master_row(4, lane, cursor[4]).1[0];
                 cursor[4] += 1;
                 let data = &self.tad[i * lanes + lane];
                 if x1 {
@@ -3163,10 +3778,13 @@ impl FastAmplitude {
                 .map(|&(l, _)| l)
                 .collect()
         });
-        let cursors = self.master_cursors(input);
         let mut flagged = Vec::new();
         let mut out = Vec::new();
-        for &(lane, cursor) in &cursors {
+        // The triangles' Källén measure of the last kinematic group.
+        let mut kallen = KallenScreen::default();
+        for ai in 0..self.active.len() {
+            let lane = self.active[ai];
+            let cursor = Cursor(self.cursor[lane]);
             let candidate = self.lane_status[lane] == FastStatus::Success
                 || (self.lane_status[lane] == FastStatus::Unstable && screened.contains(&lane));
             if !candidate {
@@ -3176,7 +3794,7 @@ impl FastAmplitude {
             // zero, e.g. a massless tadpole) has nothing to lose.
             let finite = self.staged[lane].laurent[0].abs();
             let relative = |x: f64| if x == 0. { 0. } else { x / finite };
-            let moduli = self.term_moduli(input, lane, cursor);
+            let moduli = self.moduli[lane];
             let mut estimate = relative(unit * moduli);
             // The same in absolute terms, for the comparison with the
             // re-reduction (the box-Gram loss taken of all terms).
@@ -3201,17 +3819,16 @@ impl FastAmplitude {
             // each triangle's normalised Gram, `δ = sqrt|λ(p1², p2², p3²)| /
             // max|pi²|` from the lane's invariants, at `2^-53 / δ²`. It only
             // flags (the re-reduced lane's own estimate decides); regular
-            // lanes stay far below any target.
+            // lanes stay far below any target. Measured once per kinematic
+            // group: in binary64 first, whose bound decides a regular lane
+            // exactly as the double-double value would; the double-double
+            // value enters every estimate that is recorded.
+            kallen.measure(self, lane, unit);
+            if self.lane_status[lane] == FastStatus::Success && estimate.max(kallen.bound) <= target
             {
-                let n = self.topo.n;
-                let s = &self.smat[lane * n * n..(lane + 1) * n * n];
-                for &[i1, i2, i3] in &self.topo.triangles {
-                    let [a, b, c] =
-                        [s[i2 * n + i1], s[i3 * n + i2], s[i1 * n + i3]].map(super::dd::Dd::from);
-                    let delta = super::dd::kallen_delta(a, b, c);
-                    estimate = estimate.max(unit / (delta * delta));
-                }
+                continue;
             }
+            estimate = estimate.max(kallen.exact(self, lane, unit));
             if estimate <= target && self.lane_status[lane] == FastStatus::Success {
                 continue;
             }
@@ -3417,6 +4034,8 @@ impl FastAmplitude {
             Ok(())
         })();
         let mut outcome = Vec::with_capacity(k);
+        let mut rescue_masters: std::collections::HashMap<RescueKey, [[Cd; 3]; 4]> =
+            std::collections::HashMap::new();
         for (r, &(lane, cursor, binary64_estimate, binary64_absolute)) in flagged.iter().enumerate()
         {
             if outside[r] {
@@ -3457,14 +4076,32 @@ impl FastAmplitude {
             let mut rescue_out = [[Cd::ZERO; 3]; 4];
             let mut rescue_ok = [false];
             let mut missing = false;
+            // Lanes and cuts of one kinematic point ask for the same masters:
+            // each distinct request that succeeded is reused for the rest of
+            // the call. This assumes a deterministic provider (the same
+            // value for the same family and argument bits within one
+            // evaluation), as each row is evaluated on its own. A failed
+            // request (an error, `Ok(false)` or a row not `ok`) is never
+            // stored: the next lane asks the provider again, as without the
+            // cache.
             let mut provided =
                 |family: FastMaster, args: &[Cd], width: usize| -> Option<[[Cd; 3]; 4]> {
+                    let key = rescue_key(family, args);
+                    if let Some(value) = rescue_masters.get(&key) {
+                        return Some(*value);
+                    }
                     rescue_ok[0] = false;
                     let given = masters
                         .evaluate_rescue(family, args, &mut rescue_out[..width], &mut rescue_ok)
                         .unwrap_or(false);
-                    missing |= !(given && rescue_ok[0]);
-                    (given && rescue_ok[0]).then_some(rescue_out)
+                    if !(given && rescue_ok[0]) {
+                        missing = true;
+                        return None;
+                    }
+                    let mut value = rescue_out;
+                    value[width..].fill([Cd::ZERO; 3]);
+                    rescue_masters.insert(key, value);
+                    Some(value)
                 };
             // A triangle's normalised Källén function `sqrt|λ(a, b, c)| / max`
             // of its external invariants: the provider's double-double C0
@@ -3480,7 +4117,7 @@ impl FastAmplitude {
             let size = |z: Cd| z.abs().to_f64();
             if self.any_box() {
                 for (b, &[i1, i2, i3, i4]) in self.topo.boxes.iter().enumerate() {
-                    let binary64 = self.masters[0].out[cursor[0]];
+                    let binary64 = self.master_row(0, lane, cursor[0]).1[0];
                     cursor[0] += 1;
                     let [c0, c4] = dd.box_c[b * k + r];
                     let args = [
@@ -3521,7 +4158,7 @@ impl FastAmplitude {
             }
             if self.any_triangle() {
                 for (t, &[i1, i2, i3]) in self.topo.triangles.iter().enumerate() {
-                    let binary64 = self.masters[1].out[cursor[1]];
+                    let binary64 = self.master_row(1, lane, cursor[1]).1[0];
                     cursor[1] += 1;
                     let given = provided(
                         FastMaster::C0,
@@ -3574,7 +4211,7 @@ impl FastAmplitude {
                             [C64::ZERO; 3]
                         } else {
                             row += 1;
-                            self.masters[4].out[row - 1]
+                            self.master_row(4, lane, row - 1).1[0]
                         }
                     })
                     .collect()
@@ -3592,9 +4229,9 @@ impl FastAmplitude {
                     let rank3 =
                         x1 && self.rank3_bubble(b, lane, &input.shifts[lane * n..(lane + 1) * n]);
                     let (family, width) = if rank3 { (3, 4) } else { (2, 3) };
-                    let out = &self.masters[family].out
-                        [cursor[family] * width..(cursor[family] + 1) * width];
-                    cursor[family] += 1;
+                    let row =
+                        self.bubble_rows[lane * self.topo.bubbles.len() + b][usize::from(rank3)];
+                    let out = self.master_row(family, lane, row).1;
                     let kd = sd[i2 * n + i1];
                     let given = provided(
                         if rank3 {

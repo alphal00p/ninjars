@@ -60,6 +60,10 @@ serde_json.workspace = true
 name = "fast_bench"
 required-features = ["native-masters"]
 
+[[example]]
+name = "fast_grouped_bench"
+required-features = ["native-masters"]
+
 [[test]]
 name = "fast_parity"
 required-features = ["native-masters"]
@@ -70,4 +74,8 @@ required-features = ["native-masters"]
 
 [[test]]
 name = "triangle_gram_rescue"
+required-features = ["native-masters"]
+
+[[test]]
+name = "fast_grouped"
 required-features = ["native-masters"]

@@ -222,6 +222,18 @@ pub trait FastNumerator {
         let _ = lane;
         None
     }
+
+    /// A hint: whether this numerator contracts runs of consecutive rows
+    /// with identical cut vectors as one (e.g.
+    /// [`super::TensorNumerator::set_shared_kinematics`]). The engine then
+    /// passes a box's direct evaluations solution by solution (every row's
+    /// first solution, then every row's second) instead of row by row, so the
+    /// lanes of one kinematic point are consecutive for both solutions; each
+    /// row's values are the same either way. The default `false` keeps the
+    /// row-by-row order.
+    fn shares_kinematics(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
