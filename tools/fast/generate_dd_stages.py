@@ -306,6 +306,27 @@ def engine():
                     .fold(Dd::ZERO, Dd::max);
                 self.box_lambda[b * lanes + lane] =
                     ((norm(&l[0]) + norm(&l[1])) / (scale * 2.)).to_f64().log2();""")
+    text = edit(text, """                    if self.options.cancellation_rescue {
+                        self.tri_gram_min[lane] = self.tri_gram_min[self.tri_rows[r].lane];
+                    }
+""", "")
+    text = edit(text, """                if self.options.cancellation_rescue {
+                    let ratio = (8. * gd / gs).min(1.);
+                    self.tri_gram_min[lane] = self.tri_gram_min[lane].min(ratio);
+                }
+""", "")
+    text = edit(text, """                    if self.options.cancellation_rescue {
+                        self.bub_eta_min[lane] = self.bub_eta_min[self.bub_rows[r].lane];
+                    }
+""", "")
+    text = edit(text, """                if self.options.cancellation_rescue && s.abs() >= eps {
+                    let kn2 = euclidean_norm2(&k);
+                    if kn2 > 0. {
+                        let eta = (s.abs() / kn2).min(1.);
+                        self.bub_eta_min[lane] = self.bub_eta_min[lane].min(eta);
+                    }
+                }
+""", "")
     text = text.replace("    fn boxes<", "    pub(super) fn boxes<")
     text = edit(text, "\nstruct BoxRow {", "\npub(super) struct BoxRow {")
     # The stages are methods of the double-double workspace.

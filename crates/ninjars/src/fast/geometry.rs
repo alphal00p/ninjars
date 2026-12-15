@@ -33,6 +33,91 @@ pub(crate) fn mp2(a: &RMom) -> f64 {
     mp_rr(a, a)
 }
 
+/// Squared Euclidean norm `Σ_μ a_μ²` of a real momentum's components.
+#[inline(always)]
+pub(crate) fn euclidean_norm2(a: &RMom) -> f64 {
+    a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]
+}
+
+/// Choose a cyclic rotation `[a1, a2, a3]` of a triangle cut `[c1, c2, c3]`
+/// and its two basis momenta `(k2, k0) = (v[a1] - v[a3], v[a2] - v[a1])`.
+///
+/// The triangle's exact Gram determinant `k2² k0² - (k2.k0)²` is invariant
+/// under cyclic permutation of its three edges, whereas the scale
+/// `2 |k2|_E² |k0|_E²` (and the conditioning of `Basis::from_pair`) is not:
+/// when the omitted edge `v[c3] - v[c2]` is much shorter than the other two
+/// (a soft external leg), forming the basis from the two nearly opposite hard
+/// edges destroys `2 log10(|p_hard|/|p_soft|)` digits and triggers spurious
+/// `TriangleGram` refusals or rank-amplified blowups.
+///
+/// Regular triangles whose three edges have comparable Euclidean norms keep
+/// Ninja's default order `[c1, c2, c3]` bitwise. When one edge is much shorter
+/// than the largest (`min_n * 4 < max_n`), pick a rotation that includes the
+/// shortest edge and, between the two such rotations, prefer the one whose
+/// second edge is closer to light-like (smaller `|p²|`) when their Euclidean
+/// norms are comparable, breaking ties by smaller Euclidean norm.
+#[inline(always)]
+pub(crate) fn triangle_pivot(v: &[RMom], p: [usize; 3]) -> ([usize; 3], RMom, RMom) {
+    let [c1, c2, c3] = p;
+    let e12 = sub(&v[c2], &v[c1]);
+    let e23 = sub(&v[c3], &v[c2]);
+    let e31 = sub(&v[c1], &v[c3]);
+    let n12 = euclidean_norm2(&e12);
+    let n23 = euclidean_norm2(&e23);
+    let n31 = euclidean_norm2(&e31);
+    let min_n = if n12 < n23 {
+        if n12 < n31 { n12 } else { n31 }
+    } else if n23 < n31 {
+        n23
+    } else {
+        n31
+    };
+    let max_n = if n12 > n23 {
+        if n12 > n31 { n12 } else { n31 }
+    } else if n23 > n31 {
+        n23
+    } else {
+        n31
+    };
+    if !(min_n * 1024. < max_n) {
+        return ([c1, c2, c3], e31, e12);
+    }
+    let prefer_first = |na: f64, ea: &RMom, nb: f64, eb: &RMom| -> bool {
+        if na * 1024. < nb {
+            true
+        } else if nb * 1024. < na {
+            false
+        } else {
+            let qa = mp2(ea).abs();
+            let qb = mp2(eb).abs();
+            if qa < qb {
+                true
+            } else if qb < qa {
+                false
+            } else {
+                na <= nb
+            }
+        }
+    };
+    if n23 <= n12 && n23 <= n31 {
+        if prefer_first(n12, &e12, n31, &e31) {
+            ([c2, c3, c1], e12, e23)
+        } else {
+            ([c3, c1, c2], e23, e31)
+        }
+    } else if n12 <= n31 {
+        if prefer_first(n31, &e31, n23, &e23) {
+            ([c1, c2, c3], e31, e12)
+        } else {
+            ([c2, c3, c1], e12, e23)
+        }
+    } else if prefer_first(n12, &e12, n23, &e23) {
+        ([c1, c2, c3], e31, e12)
+    } else {
+        ([c3, c1, c2], e23, e31)
+    }
+}
+
 /// Gram determinant `k1² k2² - (k1.k2)²`.
 #[inline(always)]
 pub(crate) fn gram_det(k1: &RMom, k2: &RMom) -> f64 {
@@ -365,13 +450,37 @@ pub(crate) fn box_solutions(
     let x1 = (a2 - a1 * e.r2) * beta;
     let x2 = (a1 - a2 * e.r1) * beta;
     let k23 = add(k2, k3);
-    let mk33 = mp2(&k23);
-    let me31 = mp_rr(&k23, &e.e1);
-    let me32 = mp_rr(&k23, &e.e2);
-    let me33 = mp_cr(&e.e3, &k23);
-    let me34 = mp_cr(&e.e4, &k23);
-    let inv33 = me33.inv();
-    let a3 = (m3q - m1q - mk33 - x1 * (2. * me31) - x2 * (2. * me32)) * inv33 * 0.5;
+    let n23 = euclidean_norm2(&k23);
+    let n3 = euclidean_norm2(k3);
+    let d4 = add(k1, &k23);
+    let n4 = euclidean_norm2(&d4);
+    let (inv33, me34, a3);
+    if n3 * 1024. < n23 && n3 <= n4 {
+        // Cut 3 minus Cut 2 eliminates the hard leg k2 when k3 is soft.
+        inv33 = mp_cr(&e.e3, k3).inv();
+        me34 = mp_cr(&e.e4, k3);
+        let me31 = mp_rr(k3, &e.e1);
+        let me32 = mp_rr(k3, &e.e2);
+        a3 = (m3q - m2q - mp2(k3) - 2. * mp_rr(k2, k3) - x1 * (2. * me31) - x2 * (2. * me32))
+            * inv33
+            * 0.5;
+    } else if n4 * 1024. < n23 {
+        // Cut 3 minus Cut 4 eliminates the hard leg k1 when d4 = k1 + k2 + k3 is soft.
+        inv33 = mp_cr(&e.e3, &d4).inv();
+        me34 = mp_cr(&e.e4, &d4);
+        let me31 = mp_rr(&d4, &e.e1);
+        let me32 = mp_rr(&d4, &e.e2);
+        a3 = (m3q - m4q - mp2(&d4) + 2. * mp_rr(k1, &d4) - x1 * (2. * me31) - x2 * (2. * me32))
+            * inv33
+            * 0.5;
+    } else {
+        let mk33 = mp2(&k23);
+        let me31 = mp_rr(&k23, &e.e1);
+        let me32 = mp_rr(&k23, &e.e2);
+        inv33 = mp_cr(&e.e3, &k23).inv();
+        me34 = mp_cr(&e.e4, &k23);
+        a3 = (m3q - m1q - mk33 - x1 * (2. * me31) - x2 * (2. * me32)) * inv33 * 0.5;
+    }
     let a4 = -(me34 * inv33);
     let b1 = a3 * (-2. * e.mp12);
     let b2 = a4 * (-2. * e.mp12);
