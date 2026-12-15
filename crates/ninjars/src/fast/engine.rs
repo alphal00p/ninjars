@@ -26,8 +26,9 @@ use super::complex::{C64, CMom, RMom, mp_cc, mp_cr, mp_rr};
 use super::declared_rank::{LowerRank, evaluate_declared_n2};
 use super::engine_x2::{DynMasters, DynNumerator, RankN2Engine};
 use super::geometry::{
-    Basis, box_solutions, bubble_solution, cmom_from_real, combine_real2, gram_det, mp2,
-    reference_vectors_ok, scale, sub, tadpole_candidates, triangle_solution,
+    Basis, box_solutions, bubble_solution, cmom_from_real, combine_real2, euclidean_norm2,
+    gram_det, mp2, reference_vectors_ok, scale, sub, tadpole_candidates, triangle_pivot,
+    triangle_solution,
 };
 use super::masters::{FastMaster, FastMasters};
 use super::numerator::{FastNumerator, t2_len_le3, t3_len};
@@ -228,6 +229,7 @@ struct BoxRow {
 #[derive(Clone, Copy, Debug, Default)]
 struct TriangleRow {
     lane: usize,
+    pivot: [usize; 3],
     e3: CMom,
     e4: CMom,
     amu: CMom,
@@ -993,9 +995,28 @@ pub struct FastAmplitude {
     /// Per (box, lane) `log2 λ²` of the box-Gram bound (`crate::conditioning`),
     /// for [`FastOptions::cancellation_rescue`]'s trigger.
     box_lambda: Vec<f64>,
+    /// Per lane the smallest normalised triangle basis Gram ratio
+    /// `min(8 |det G| / gram_scale, 1)` across its triangles (only with
+    /// [`FastOptions::cancellation_rescue`]), complementing `KallenScreen` on
+    /// 1-mass triangles where `δ_Källén = 1`.
+    tri_gram_min: Vec<f64>,
+    /// Per lane the smallest off-shell bubble virtuality ratio
+    /// `min(|k²| / |k|_E², 1)` across active bubbles with `|k²| >= eps` (only
+    /// with [`FastOptions::cancellation_rescue`]), catching nearly-lightlike
+    /// soft/collinear bubbles whose light-like shift rounding is amplified as
+    /// `1 / η²`.
+    bub_eta_min: Vec<f64>,
     tri: Vec<TriangleData>,
     bub: Vec<BubbleData>,
+    /// Per (bubble, lane) peak integrated-coefficient magnitudes across
+    /// `divide_t2` and parent-triangle subtractions (only with
+    /// [`FastOptions::cancellation_rescue`]).
+    bub_max: Vec<[f64; 6]>,
     tad: Vec<TadpoleData>,
+    /// Per (tadpole, lane) peak integrated-coefficient magnitudes across
+    /// `divide_t3` and parent subtractions (only with
+    /// [`FastOptions::cancellation_rescue`]).
+    tad_max: Vec<[f64; 3]>,
     calls: Calls,
     box_rows: Vec<BoxRow>,
     tri_rows: Vec<TriangleRow>,
@@ -1028,6 +1049,10 @@ pub struct FastAmplitude {
     /// Per lane `sum |terms|` of its finite part, in `integrate`'s order
     /// (only with [`FastOptions::cancellation_rescue`]).
     moduli: Vec<f64>,
+    /// Per lane excess pre-subtraction moduli from bubble and tadpole
+    /// coefficient-level subtractions that cancelled >10 bits before
+    /// `integrate` (only with [`FastOptions::cancellation_rescue`]).
+    sub_moduli: Vec<f64>,
     /// The lane-major kinematics of a [`FastGroupedInput`].
     grouped: Box<GroupedKinematics>,
     /// The engine that replaces this one's stages, present iff
@@ -1173,9 +1198,13 @@ impl FastAmplitude {
             bounds: Vec::new(),
             box_c: Vec::new(),
             box_lambda: Vec::new(),
+            tri_gram_min: Vec::new(),
+            bub_eta_min: Vec::new(),
             tri: Vec::new(),
             bub: Vec::new(),
+            bub_max: Vec::new(),
             tad: Vec::new(),
+            tad_max: Vec::new(),
             calls: Calls::default(),
             box_rows: Vec::new(),
             tri_rows: Vec::new(),
@@ -1191,6 +1220,7 @@ impl FastAmplitude {
             cursor: Vec::new(),
             bubble_rows: Vec::new(),
             moduli: Vec::new(),
+            sub_moduli: Vec::new(),
             grouped: Box::default(),
             replacement: None,
         }
@@ -1708,9 +1738,18 @@ impl FastAmplitude {
         self.box_c
             .resize(self.topo.boxes.len() * lanes, [C64::ZERO; 2]);
         self.box_lambda.clear();
+        self.tri_gram_min.clear();
+        self.bub_eta_min.clear();
+        self.bub_max.clear();
+        self.tad_max.clear();
         if self.options.cancellation_rescue {
             self.box_lambda
                 .resize(self.topo.boxes.len() * lanes, f64::NEG_INFINITY);
+            self.tri_gram_min.resize(lanes, 1.);
+            self.bub_eta_min.resize(lanes, 1.);
+            self.bub_max
+                .resize(self.topo.bubbles.len() * lanes, [0.; 6]);
+            self.tad_max.resize(n * lanes, [0.; 3]);
         }
         self.tri
             .resize(self.topo.triangles.len() * lanes, TriangleData::default());
@@ -2112,7 +2151,6 @@ impl FastAmplitude {
                 return Ok(());
             }
             let p = self.topo.triangles[t];
-            let [c1, c2, c3] = p;
             self.tri_rows.clear();
             // The geometry of the last group (its row, `None`: failed).
             let (mut shared_head, mut shared_row) = (usize::MAX, None::<usize>);
@@ -2123,6 +2161,9 @@ impl FastAmplitude {
                         fail_repeat(&mut self.alive, &mut self.lane_status, lane);
                         continue;
                     };
+                    if self.options.cancellation_rescue {
+                        self.tri_gram_min[lane] = self.tri_gram_min[self.tri_rows[r].lane];
+                    }
                     let row = TriangleRow {
                         lane,
                         ..self.tri_rows[r]
@@ -2134,9 +2175,11 @@ impl FastAmplitude {
                 (shared_head, shared_row) = (self.head[lane], None);
                 let v = &input.shifts[lane * n..(lane + 1) * n];
                 let m = &input.masses_squared[lane * n..(lane + 1) * n];
-                let k0 = sub(&v[c2], &v[c1]);
-                let k2 = sub(&v[c1], &v[c3]);
-                if !check.relative(gram_det(&k2, &k0).abs(), gram_scale(&k2, &k0)) {
+                let (pivot, k2, k0) = triangle_pivot(v, p);
+                let [a1, a2, a3] = pivot;
+                let gd = gram_det(&k2, &k0).abs();
+                let gs = gram_scale(&k2, &k0);
+                if !check.relative(gd, gs) {
                     fail(
                         &mut self.alive,
                         &mut self.lane_status,
@@ -2145,11 +2188,16 @@ impl FastAmplitude {
                     );
                     continue;
                 }
+                if self.options.cancellation_rescue {
+                    let ratio = (8. * gd / gs).min(1.);
+                    self.tri_gram_min[lane] = self.tri_gram_min[lane].min(ratio);
+                }
                 let e = Basis::from_pair(&k2, &k0, eps);
-                let (y1, y2, param) = triangle_solution(&k2, &k0, &e, m[c1], m[c2], m[c3]);
-                let amu = sub_cr(&combine_real2(y1, &e.e1, y2, &e.e2), &v[c1]);
+                let (y1, y2, param) = triangle_solution(&k2, &k0, &e, m[a1], m[a2], m[a3]);
+                let amu = sub_cr(&combine_real2(y1, &e.e1, y2, &e.e2), &v[a1]);
                 self.tri_rows.push(TriangleRow {
                     lane,
+                    pivot,
                     e3: e.e3,
                     e4: e.e4,
                     amu,
@@ -2203,23 +2251,24 @@ impl FastAmplitude {
                 let inv34 = 1. / row.e34;
                 let vmax4 = 4. * self.bounds[lane].0;
                 let (bound3, bound4) = (vmax4 * taxicab_sum(&row.e3), vmax4 * taxicab_sum(&row.e4));
+                let [a1, a2, a3] = row.pivot;
                 let mut stable = true;
                 for &j in cp {
-                    let pdiff = sub(&v[j], &v[c1]);
+                    let pdiff = sub(&v[j], &v[a1]);
                     let e3p = mp_cr(&row.e3, &pdiff);
                     let e4p = mp_cr(&row.e4, &pdiff);
                     let (d0a, d0b) = (e3p * 2., e4p * 2.);
                     if !check.relative_within(d0a.taxicab(), bound3, || {
-                        difference_scale(&row.e3, &v[j], &v[c1])
+                        difference_scale(&row.e3, &v[j], &v[a1])
                     }) || !check.relative_within(d0b.taxicab(), bound4, || {
-                        difference_scale(&row.e4, &v[j], &v[c1])
+                        difference_scale(&row.e4, &v[j], &v[a1])
                     }) {
                         stable = false;
                         break;
                     }
                     // Only the terms the truncated division reads are formed.
                     let d1 = if nterms > 1 {
-                        mp_cr(&row.amu, &pdiff) * 2. + (vsq[j] - vsq[c1]) - m[j] + m[c1]
+                        mp_cr(&row.amu, &pdiff) * 2. + (vsq[j] - vsq[a1]) - m[j] + m[a1]
                     } else {
                         C64::ZERO
                     };
@@ -2236,8 +2285,8 @@ impl FastAmplitude {
                     let test = euclidean_or(
                         InstabilityTest::TriangleExpansion,
                         &row.e3,
-                        &sub(&v[c1], &v[c3]),
-                        &sub(&v[c2], &v[c1]),
+                        &sub(&v[a1], &v[a3]),
+                        &sub(&v[a2], &v[a1]),
                     );
                     fail(&mut self.alive, &mut self.lane_status, lane, test);
                     continue;
@@ -2355,6 +2404,9 @@ impl FastAmplitude {
                 }
                 if self.head[lane] == shared_head {
                     let r = shared_row;
+                    if self.options.cancellation_rescue {
+                        self.bub_eta_min[lane] = self.bub_eta_min[self.bub_rows[r].lane];
+                    }
                     self.calls.lanes.push(lane);
                     self.calls.v0.push(self.calls.v0[r]);
                     self.calls.v1.push(self.calls.v1[r]);
@@ -2370,6 +2422,13 @@ impl FastAmplitude {
                 }
                 (shared_head, shared_row) = (self.head[lane], self.bub_rows.len());
                 let k = sub(&v[c1], &v[c2]);
+                if self.options.cancellation_rescue && s.abs() >= eps {
+                    let kn2 = euclidean_norm2(&k);
+                    if kn2 > 0. {
+                        let eta = (s.abs() / kn2).min(1.);
+                        self.bub_eta_min[lane] = self.bub_eta_min[lane].min(eta);
+                    }
+                }
                 let e = Basis::from_single(&k, eps);
                 let (b0, b1, param) = bubble_solution(&k, &e, m[c1], m[c2]);
                 let e1effl = [b0 * e.e2[0], b0 * e.e2[1], b0 * e.e2[2], b0 * e.e2[3]];
@@ -2428,7 +2487,16 @@ impl FastAmplitude {
                 let mut stable = true;
                 for &j in cp {
                     let pdiff = sub(&v[j], &v[c1]);
-                    let e3k = mp_cr(&e.e3, &pdiff);
+                    // e3 and e4 are orthogonal to k = v[c1] - v[c2], so
+                    // v[j] - v[c2] gives the same dot products without
+                    // hard-minus-hard cancellation when v[j] - v[c2] is soft.
+                    let pdiff2 = sub(&v[j], &v[c2]);
+                    let e_vec = if euclidean_norm2(&pdiff2) * 1024. < euclidean_norm2(&pdiff) {
+                        &pdiff2
+                    } else {
+                        &pdiff
+                    };
+                    let e3k = mp_cr(&e.e3, e_vec);
                     if !check.absolute(e3k.taxicab() * 2.) {
                         stable = false;
                         break;
@@ -2436,16 +2504,20 @@ impl FastAmplitude {
                     // a0 = b0 e2 and a1 = e1 + b1 e2 with real e1, e2.
                     let e2p = mp_rr(&e.e2, &pdiff);
                     let e1k = row.b0 * e2p;
+                    let f = mp2(&pdiff) + (m[c1] - m[j]);
+                    let d1 = if euclidean_norm2(&pdiff) * 1024. < euclidean_norm2(&v[c1]) {
+                        e1k * 2. + f
+                    } else {
+                        (e1k - mp_rr(&v[c1], &pdiff)) * 2. + (vsq[j] - vsq[c1]) + (-m[j] + m[c1])
+                    };
                     uncut[j] = Uncut {
                         e3k,
                         ie3k: e3k.inv(),
-                        e4k: mp_cr(&e.e4, &pdiff),
+                        e4k: mp_cr(&e.e4, e_vec),
                         e1k,
                         e2k: mp_rr(&e.e1, &pdiff) + row.b1 * e2p,
-                        d1: (e1k - mp_rr(&v[c1], &pdiff)) * 2.
-                            + (vsq[j] - vsq[c1])
-                            + (-m[j] + m[c1]),
-                        f: mp2(&pdiff) + (m[c1] - m[j]),
+                        d1,
+                        f,
                     };
                 }
                 if !stable {
@@ -2467,6 +2539,34 @@ impl FastAmplitude {
                         [u.d1, C64::real(2. * u.e2k)],
                         [row.param[0] * d2, d2, row.param[1] * d2, row.param[2] * d2],
                     );
+                }
+                let inv12 = 1. / e.mp12;
+                let mut bub_peak = [C64::ZERO.abs(); 6];
+                let track_bub = self.options.cancellation_rescue && correct_all.is_some();
+                let mut sample_bub = |exp: &[C64]| {
+                    if !x1 {
+                        let jext0 = (rmn + 2) as usize + usize::from(quad);
+                        let jext0x1 = if quad { 5 } else { 2 };
+                        bub_peak[0] = bub_peak[0].max(exp[jext0].abs());
+                        if lin {
+                            bub_peak[1] = bub_peak[1].max((exp[jext0x1] * inv12).abs());
+                        }
+                        if quad {
+                            bub_peak[2] = bub_peak[2].max((exp[6] * (inv12 * inv12)).abs());
+                            bub_peak[3] = bub_peak[3].max(exp[4].abs());
+                        }
+                    } else {
+                        let i2 = inv12 * inv12;
+                        bub_peak[0] = bub_peak[0].max(exp[7].abs());
+                        bub_peak[1] = bub_peak[1].max((exp[9] * inv12).abs());
+                        bub_peak[2] = bub_peak[2].max((exp[11] * i2).abs());
+                        bub_peak[3] = bub_peak[3].max(exp[8].abs());
+                        bub_peak[4] = bub_peak[4].max((exp[10] * inv12).abs());
+                        bub_peak[5] = bub_peak[5].max((exp[12] * (i2 * inv12)).abs());
+                    }
+                };
+                if track_bub {
+                    sample_bub(numexp);
                 }
                 if let Some(all) = correct_all {
                     let e4eff = scale_c(&e.e4, e4s);
@@ -2503,9 +2603,14 @@ impl FastAmplitude {
                             &pair,
                             u.f,
                         );
+                        if track_bub {
+                            sample_bub(numexp);
+                        }
                     }
                 }
-                let inv12 = 1. / e.mp12;
+                if self.options.cancellation_rescue {
+                    self.bub_max[b * lanes + lane] = bub_peak;
+                }
                 let data = &mut self.bub[b * lanes + lane];
                 data.e2 = e.e2;
                 data.e3 = e.e3;
@@ -2781,6 +2886,8 @@ impl FastAmplitude {
                     e34: -mp_rr(&e.e1, &e.e2),
                     ..TadpoleData::default()
                 };
+                let mut tad_peak = [C64::ZERO.abs(); 3];
+                let track_tad = self.options.cancellation_rescue && (any_triangle || any_bubble);
                 for orientation in 0..orientations {
                     let offset = (orientation * rows + r) * width;
                     let numexp = &mut self.calls.out[offset..offset + width];
@@ -2793,15 +2900,20 @@ impl FastAmplitude {
                             stable = false;
                             break;
                         }
+                        let f = mp2(&pdiff) + (m[a] - m[j]);
+                        let d1 = if euclidean_norm2(&pdiff) * 1024. < euclidean_norm2(&v[a]) {
+                            f
+                        } else {
+                            C64::real(2. * mp_rr(&amu, &pdiff) + (vsq[j] - vsq[a])) - m[j] + m[a]
+                        };
                         uncut[j] = Uncut {
                             e3k,
                             ie3k: e3k.inv(),
                             e4k: mp_cr(&ev4, &pdiff),
                             e1k: C64::ZERO,
                             e2k: 0.,
-                            d1: C64::real(2. * mp_rr(&amu, &pdiff) + (vsq[j] - vsq[a])) - m[j]
-                                + m[a],
-                            f: mp2(&pdiff) + (m[a] - m[j]),
+                            d1,
+                            f,
                         };
                     }
                     if !stable {
@@ -2811,6 +2923,20 @@ impl FastAmplitude {
                         let u = &uncut[j];
                         let d2 = u.e4k * 2.;
                         divide_t3(numexp, nterms, u.ie3k * 0.5, u.d1, [param * d2, d2]);
+                    }
+                    let scale15 = (2. / e.mp34()).abs();
+                    let mut sample_tad = |exp: &[C64]| {
+                        if !x1 {
+                            tad_peak[0] = tad_peak[0].max(exp[(1 + rmn) as usize].abs());
+                        } else if orientation == 0 {
+                            tad_peak[0] = tad_peak[0].max(exp[2].abs());
+                            tad_peak[1] = tad_peak[1].max(exp[3].abs());
+                        } else {
+                            tad_peak[2] = tad_peak[2].max(exp[3].abs() * scale15);
+                        }
+                    };
+                    if track_tad {
+                        sample_tad(numexp);
                     }
                     if any_triangle {
                         for &(t, [u0, u1]) in tri_parents {
@@ -2825,6 +2951,9 @@ impl FastAmplitude {
                                 tadpole_from_triangle(
                                     numexp, &tri.e3, &tri.e4, &tri.c, &ev3, k0, k1, rmn,
                                 );
+                            }
+                            if track_tad {
+                                sample_tad(numexp);
                             }
                         }
                     }
@@ -2843,6 +2972,9 @@ impl FastAmplitude {
                                     numexp, &bub.e2, &bub.e3, &bub.e4, &kbol, &bub.c, &ev3, u, rmn,
                                 );
                             }
+                            if track_tad {
+                                sample_tad(numexp);
+                            }
                         }
                     }
                     if !x1 {
@@ -2851,6 +2983,9 @@ impl FastAmplitude {
                         data.c0 = numexp[2];
                         data.c14 = numexp[3];
                     } else {
+                        if track_tad {
+                            tad_peak[2] = tad_peak[2].max(data.c14.abs() * scale15);
+                        }
                         data.c15 = (numexp[3] - data.c14) * (2. / e.mp34());
                     }
                 }
@@ -2862,6 +2997,9 @@ impl FastAmplitude {
                         InstabilityTest::TadpoleExpansion,
                     );
                     continue;
+                }
+                if self.options.cancellation_rescue {
+                    self.tad_max[a * lanes + lane] = tad_peak;
                 }
                 self.tad[a * lanes + lane] = data;
             }
@@ -2898,6 +3036,7 @@ impl FastAmplitude {
         }
         if moduli {
             self.moduli.resize(lanes, 0.);
+            self.sub_moduli.resize(lanes, 0.);
         }
         // Collect requests group-major in Ninja's contraction order: the
         // first lane of each kinematic group requests its masters, which its
@@ -3085,8 +3224,14 @@ impl FastAmplitude {
             let mut res = [C64::ZERO; 3];
             let mut rational = C64::ZERO;
             // `sum |terms|` (`FastOptions::cancellation_rescue`), term by term
-            // as the contraction forms them.
+            // as the contraction forms them, plus `sub_sum` for bubble/tadpole
+            // coefficient-level subtractions that cancelled >4 bits before
+            // `integrate`.
             let mut sum = 0.;
+            let mut sub_sum = 0.;
+            let add_cancel = |pre: f64, post: f64, weight: f64| -> f64 {
+                if pre > 1024. * post { pre * weight } else { 0. }
+            };
             if any_box {
                 for b in 0..self.topo.boxes.len() {
                     let row = cursor[0];
@@ -3183,6 +3328,22 @@ impl FastAmplitude {
                             sum += ((C64::real(k) - m[i1] * 2. - m[i2] * 4.) * ke2 * c[10]).abs()
                                 / 12.;
                         }
+                        let mx = self.bub_max[b * lanes + lane];
+                        sub_sum += add_cancel(mx[0], c[0].abs(), out[0][0].abs())
+                            + add_cancel(mx[1], c[1].abs(), (ke2 * out[1][0]).abs())
+                            + add_cancel(mx[2], c[2].abs(), (ke2 * ke2 * out[2][0]).abs())
+                            + add_cancel(mx[3], c[9].abs(), b06.abs());
+                        if rank3 {
+                            sub_sum +=
+                                add_cancel(mx[5], c[13].abs(), (ke2 * ke2 * ke2 * out[3][0]).abs());
+                        }
+                        if x1 {
+                            sub_sum += add_cancel(
+                                mx[4],
+                                c[10].abs(),
+                                ((C64::real(k) - m[i1] * 2. - m[i2] * 4.) * ke2).abs() / 12.,
+                            );
+                        }
                     }
                 }
             }
@@ -3207,6 +3368,17 @@ impl FastAmplitude {
                             sum += (c0 * integral[0]).abs()
                                 + ((data.c14 + data.c15 * (data.e34 * 0.25)) * m[i] * m[i] * 0.5)
                                     .abs();
+                            let mx = self.tad_max[i * lanes + lane];
+                            let m2_half = (m[i] * m[i] * 0.5).abs();
+                            let e34q = (data.e34 * 0.25).abs();
+                            sub_sum += add_cancel(mx[0], data.c0.abs(), integral[0].abs())
+                                + add_cancel(
+                                    mx[2],
+                                    data.c15.abs(),
+                                    m[i].abs() * e34q * integral[0].abs(),
+                                )
+                                + add_cancel(mx[1], data.c14.abs(), m2_half)
+                                + add_cancel(mx[2], data.c15.abs(), e34q * m2_half);
                         }
                     } else {
                         for k in 0..3 {
@@ -3214,12 +3386,15 @@ impl FastAmplitude {
                         }
                         if moduli {
                             sum += (data.c0 * integral[0]).abs();
+                            let mx = self.tad_max[i * lanes + lane];
+                            sub_sum += add_cancel(mx[0], data.c0.abs(), integral[0].abs());
                         }
                     }
                 }
             }
             if moduli {
                 self.moduli[lane] = sum;
+                self.sub_moduli[lane] = sub_sum;
             }
             if !ok {
                 self.lane_status[lane] = FastStatus::MasterFailed;
@@ -3794,10 +3969,12 @@ impl FastAmplitude {
             // zero, e.g. a massless tadpole) has nothing to lose.
             let finite = self.staged[lane].laurent[0].abs();
             let relative = |x: f64| if x == 0. { 0. } else { x / finite };
-            let moduli = self.moduli[lane];
+            let term_moduli = self.moduli[lane];
+            let moduli = term_moduli + self.sub_moduli[lane];
             let mut estimate = relative(unit * moduli);
             // The same in absolute terms, for the comparison with the
-            // re-reduction (the box-Gram loss taken of all terms).
+            // re-reduction (the box-Gram loss taken of all integrated terms,
+            // excluding bubble/tadpole pre-subtraction peaks).
             let mut absolute = (unit * moduli).max(unit * self.mu_error[lane]);
             // The box coefficients' own loss at a nearly degenerate box Gram,
             // which the final contraction does not show.
@@ -3807,9 +3984,27 @@ impl FastAmplitude {
                     self.topo.rank,
                     f64::MANTISSA_DIGITS,
                 );
-                absolute = absolute.max(gram * moduli);
+                absolute = absolute.max(gram * term_moduli);
             }
-            estimate = estimate.max(relative(absolute));
+            // Normalised triangle basis-Gram loss when a triangle loses >10
+            // bits in its Gram determinant (catching 1-mass collinear/soft
+            // triangles where `KallenScreen`'s `δ_Källén` is identically 1),
+            // and off-shell nearly-lightlike bubble loss `2^-53 / η²` where
+            // `η = |k²| / |k|_E² < 2^-10`.
+            let tri_gram = if self.tri_gram_min[lane] < 1. / 1024. {
+                unit / self.tri_gram_min[lane]
+            } else {
+                0.
+            };
+            let bub_lightlike = if self.bub_eta_min[lane] < 1. / 1024. {
+                let eta = self.bub_eta_min[lane];
+                unit / (eta * eta)
+            } else {
+                0.
+            };
+            let geom_loss = tri_gram.max(bub_lightlike);
+            absolute = absolute.max(geom_loss * finite);
+            estimate = estimate.max(relative(absolute)).max(geom_loss);
             // The box mu-expansion screen's first-order rounding estimate
             // (`crate::conditioning`, units of the unit roundoff), which the
             // contraction does not show either.
@@ -4113,7 +4308,7 @@ impl FastAmplitude {
             let mut rational = Cd::ZERO;
             // The moduli of the finite terms, split by the precision of their
             // least precise factor: the re-reduced lane's own estimate.
-            let (mut m64, mut mdd) = (0f64, 0f64);
+            let (mut m64, mut mdd, mut mdd_sub) = (0f64, 0f64, 0f64);
             let size = |z: Cd| z.abs().to_f64();
             if self.any_box() {
                 for (b, &[i1, i2, i3, i4]) in self.topo.boxes.iter().enumerate() {
@@ -4285,6 +4480,32 @@ impl FastAmplitude {
                         rational += b06 * c[9];
                     }
                     mdd += size(rational - before);
+                    let mx = dd.bub_max[b * k + r];
+                    let add_cancel = |pre: f64, post: f64, weight: f64| -> f64 {
+                        if pre > 1024. * post { pre * weight } else { 0. }
+                    };
+                    mdd_sub += add_cancel(mx[0].to_f64(), size(c[0]), size(tensors[0][0]))
+                        + add_cancel(mx[1].to_f64(), size(c[1]), size(tensors[1][0] * ke2))
+                        + add_cancel(
+                            mx[2].to_f64(),
+                            size(c[2]),
+                            size(tensors[2][0] * (ke2 * ke2)),
+                        )
+                        + add_cancel(mx[3].to_f64(), size(c[9]), size(b06));
+                    if rank3 {
+                        mdd_sub += add_cancel(
+                            mx[5].to_f64(),
+                            size(c[13]),
+                            size(tensors[3][0] * (ke2 * ke2 * ke2)),
+                        );
+                    }
+                    if x1 {
+                        mdd_sub += add_cancel(
+                            mx[4].to_f64(),
+                            size(c[10]),
+                            size((Cd::real(kd) - md[i1] * 2. - md[i2] * 4.) * ke2) / 12.,
+                        );
+                    }
                 }
             }
             if self.any_tadpole() {
@@ -4314,6 +4535,24 @@ impl FastAmplitude {
                         m64 += size(res[0] - res_before)
                     }
                     mdd += size(rational - rational_before);
+                    let mx = dd.tad_max[i * k + r];
+                    let add_cancel = |pre: f64, post: f64, weight: f64| -> f64 {
+                        if pre > 1024. * post { pre * weight } else { 0. }
+                    };
+                    if x1 {
+                        let m2_half = size(mi * mi) * 0.5;
+                        let e34q = (data.e34 * 0.25).abs().to_f64();
+                        mdd_sub += add_cancel(mx[0].to_f64(), size(data.c0), size(integral[0]))
+                            + add_cancel(
+                                mx[2].to_f64(),
+                                size(data.c15),
+                                size(mi) * e34q * size(integral[0]),
+                            )
+                            + add_cancel(mx[1].to_f64(), size(data.c14), m2_half)
+                            + add_cancel(mx[2].to_f64(), size(data.c15), e34q * m2_half);
+                    } else {
+                        mdd_sub += add_cancel(mx[0].to_f64(), size(data.c0), size(integral[0]));
+                    }
                 }
             }
             let result = FastResult {
@@ -4326,22 +4565,38 @@ impl FastAmplitude {
                 rational: rational.to_c64(),
             };
             let finite = result.laurent[0].abs();
-            let moduli = m64 + mdd;
+            let term_moduli = m64 + mdd;
             // The re-reduced lane's own absolute error estimate: terms with a
-            // binary64 factor at 2^-53, double-double terms at
-            // 2^-DD_TERM_BITS, and the rounding of the served binary64 value;
-            // inside the box stage the double-double coefficients themselves
-            // lose `(r + 1)/2 log2 λ²` bits at a nearly degenerate box Gram
-            // (a relative error of the box terms, taken of all terms); the box
-            // mu-expansion screen's rounding estimate of the same boxes, at
-            // the double-double unit.
-            let rounding =
-                m64 * 2f64.powi(-53) + mdd * 2f64.powi(-DD_TERM_BITS) + finite * 2f64.powi(-53);
+            // binary64 factor at 2^-53, double-double terms (including bubble/
+            // tadpole subtraction peaks) at 2^-DD_TERM_BITS, and the rounding
+            // of the served binary64 value; inside the box stage the
+            // double-double coefficients themselves lose `(r + 1)/2 log2 λ²`
+            // bits at a nearly degenerate box Gram (a relative error of the
+            // box terms, taken of all integrated terms); the box mu-expansion
+            // screen's rounding estimate of the same boxes, at the
+            // double-double unit.
+            let rounding = m64 * 2f64.powi(-53)
+                + (mdd + mdd_sub) * 2f64.powi(-DD_TERM_BITS)
+                + finite * 2f64.powi(-53);
             let gram = (0..self.topo.boxes.len())
                 .map(|b| box_gram_error(dd.box_lambda[b * k + r], self.topo.rank, 106))
                 .fold(0f64, f64::max);
+            let tri_gram = if self.tri_gram_min[lane] < 1. / 1024. {
+                2f64.powi(-DD_TERM_BITS) / self.tri_gram_min[lane]
+            } else {
+                0.
+            };
+            let bub_lightlike = if self.bub_eta_min[lane] < 1. / 1024. {
+                let eta = self.bub_eta_min[lane];
+                2f64.powi(-DD_TERM_BITS) / (eta * eta)
+            } else {
+                0.
+            };
             let mu = self.mu_error[lane] * 2f64.powi(-DD_MU_BITS);
-            let absolute = rounding.max(gram * moduli).max(mu);
+            let absolute = rounding
+                .max(gram * term_moduli)
+                .max(tri_gram.max(bub_lightlike) * finite)
+                .max(mu);
             // Its relative estimate: the same absolute estimate over the
             // value (one normalization for acceptance and the record).
             let estimate = absolute / finite;

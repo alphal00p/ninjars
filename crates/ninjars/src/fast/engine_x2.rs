@@ -54,7 +54,7 @@ use super::engine::{
 };
 use super::geometry::{
     Basis, box_solutions, bubble_solution, cmom_from_real, combine_real2, gram_det, mp2,
-    reference_vectors_ok, scale, sub, triangle_solution,
+    reference_vectors_ok, scale, sub, triangle_pivot, triangle_solution,
 };
 use super::masters::{FastMaster, FastMasters};
 use super::numerator::{FastNumerator, t2_len, t3_len};
@@ -119,6 +119,7 @@ struct BoxRowX2 {
 #[derive(Clone, Copy, Debug, Default)]
 struct TriangleRowX2 {
     lane: usize,
+    pivot: [usize; 3],
     e3: CMom,
     e4: CMom,
     amu: CMom,
@@ -852,14 +853,13 @@ impl RankN2Engine {
                 return Ok(());
             }
             let p = topo.triangles[t];
-            let [c1, c2, c3] = p;
             self.tri_rows.clear();
             for ai in 0..self.active.len() {
                 let lane = self.active[ai];
                 let v = &input.shifts[lane * n..(lane + 1) * n];
                 let m = &input.masses_squared[lane * n..(lane + 1) * n];
-                let k0 = sub(&v[c2], &v[c1]);
-                let k2 = sub(&v[c1], &v[c3]);
+                let (pivot, k2, k0) = triangle_pivot(v, p);
+                let [a1, a2, a3] = pivot;
                 if !check.relative(gram_det(&k2, &k0).abs(), gram_scale(&k2, &k0)) {
                     fail(
                         &mut self.alive,
@@ -870,10 +870,11 @@ impl RankN2Engine {
                     continue;
                 }
                 let e = Basis::from_pair(&k2, &k0, eps);
-                let (y1, y2, param) = triangle_solution(&k2, &k0, &e, m[c1], m[c2], m[c3]);
-                let amu = sub_cr(&combine_real2(y1, &e.e1, y2, &e.e2), &v[c1]);
+                let (y1, y2, param) = triangle_solution(&k2, &k0, &e, m[a1], m[a2], m[a3]);
+                let amu = sub_cr(&combine_real2(y1, &e.e1, y2, &e.e2), &v[a1]);
                 self.tri_rows.push(TriangleRowX2 {
                     lane,
+                    pivot,
                     e3: e.e3,
                     e4: e.e4,
                     amu,
@@ -929,21 +930,22 @@ impl RankN2Engine {
                 let inv34 = 1. / row.e34;
                 let vmax4 = 4. * self.bounds[lane].0;
                 let (bound3, bound4) = (vmax4 * taxicab_sum(&row.e3), vmax4 * taxicab_sum(&row.e4));
+                let [a1, a2, a3] = row.pivot;
                 let mut stable = true;
                 for &j in cp {
-                    let pdiff = sub(&v[j], &v[c1]);
+                    let pdiff = sub(&v[j], &v[a1]);
                     let e3p = mp_cr(&row.e3, &pdiff);
                     let e4p = mp_cr(&row.e4, &pdiff);
                     let (d0a, d0b) = (e3p * 2., e4p * 2.);
                     if !check.relative_within(d0a.taxicab(), bound3, || {
-                        difference_scale(&row.e3, &v[j], &v[c1])
+                        difference_scale(&row.e3, &v[j], &v[a1])
                     }) || !check.relative_within(d0b.taxicab(), bound4, || {
-                        difference_scale(&row.e4, &v[j], &v[c1])
+                        difference_scale(&row.e4, &v[j], &v[a1])
                     }) {
                         stable = false;
                         break;
                     }
-                    let d1 = mp_cr(&row.amu, &pdiff) * 2. + (vsq[j] - vsq[c1]) - m[j] + m[c1];
+                    let d1 = mp_cr(&row.amu, &pdiff) * 2. + (vsq[j] - vsq[a1]) - m[j] + m[a1];
                     let (a, b) = (e4p * inv34, e3p * inv34);
                     divide_t3_6(num1, d0a.inv(), d1, [row.param * a, a]);
                     divide_t3_6(num2, d0b.inv(), d1, [row.param * b, b]);
@@ -952,8 +954,8 @@ impl RankN2Engine {
                     let test = euclidean_or(
                         InstabilityTest::TriangleExpansion,
                         &row.e3,
-                        &sub(&v[c1], &v[c3]),
-                        &sub(&v[c2], &v[c1]),
+                        &sub(&v[a1], &v[a3]),
+                        &sub(&v[a2], &v[a1]),
                     );
                     fail(&mut self.alive, &mut self.lane_status, lane, test);
                     continue;

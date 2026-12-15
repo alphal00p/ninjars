@@ -53,6 +53,91 @@ pub(crate) fn mp2(a: &RMom) -> Dd {
     mp_rr(a, a)
 }
 
+/// Squared Euclidean norm `Σ_μ a_μ²` of a real momentum's components.
+#[inline(always)]
+pub(crate) fn euclidean_norm2(a: &RMom) -> Dd {
+    a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]
+}
+
+/// Choose a cyclic rotation `[a1, a2, a3]` of a triangle cut `[c1, c2, c3]`
+/// and its two basis momenta `(k2, k0) = (v[a1] - v[a3], v[a2] - v[a1])`.
+///
+/// The triangle's exact Gram determinant `k2² k0² - (k2.k0)²` is invariant
+/// under cyclic permutation of its three edges, whereas the scale
+/// `2 |k2|_E² |k0|_E²` (and the conditioning of `Basis::from_pair`) is not:
+/// when the omitted edge `v[c3] - v[c2]` is much shorter than the other two
+/// (a soft external leg), forming the basis from the two nearly opposite hard
+/// edges destroys `2 log10(|p_hard|/|p_soft|)` digits and triggers spurious
+/// `TriangleGram` refusals or rank-amplified blowups.
+///
+/// Regular triangles whose three edges have comparable Euclidean norms keep
+/// Ninja's default order `[c1, c2, c3]` bitwise. When one edge is much shorter
+/// than the largest (`min_n * 4 < max_n`), pick a rotation that includes the
+/// shortest edge and, between the two such rotations, prefer the one whose
+/// second edge is closer to light-like (smaller `|p²|`) when their Euclidean
+/// norms are comparable, breaking ties by smaller Euclidean norm.
+#[inline(always)]
+pub(crate) fn triangle_pivot(v: &[RMom], p: [usize; 3]) -> ([usize; 3], RMom, RMom) {
+    let [c1, c2, c3] = p;
+    let e12 = sub(&v[c2], &v[c1]);
+    let e23 = sub(&v[c3], &v[c2]);
+    let e31 = sub(&v[c1], &v[c3]);
+    let n12 = euclidean_norm2(&e12);
+    let n23 = euclidean_norm2(&e23);
+    let n31 = euclidean_norm2(&e31);
+    let min_n = if n12 < n23 {
+        if n12 < n31 { n12 } else { n31 }
+    } else if n23 < n31 {
+        n23
+    } else {
+        n31
+    };
+    let max_n = if n12 > n23 {
+        if n12 > n31 { n12 } else { n31 }
+    } else if n23 > n31 {
+        n23
+    } else {
+        n31
+    };
+    if !(min_n * 1024. < max_n) {
+        return ([c1, c2, c3], e31, e12);
+    }
+    let prefer_first = |na: Dd, ea: &RMom, nb: Dd, eb: &RMom| -> bool {
+        if na * 1024. < nb {
+            true
+        } else if nb * 1024. < na {
+            false
+        } else {
+            let qa = mp2(ea).abs();
+            let qb = mp2(eb).abs();
+            if qa < qb {
+                true
+            } else if qb < qa {
+                false
+            } else {
+                na <= nb
+            }
+        }
+    };
+    if n23 <= n12 && n23 <= n31 {
+        if prefer_first(n12, &e12, n31, &e31) {
+            ([c2, c3, c1], e12, e23)
+        } else {
+            ([c3, c1, c2], e23, e31)
+        }
+    } else if n12 <= n31 {
+        if prefer_first(n31, &e31, n23, &e23) {
+            ([c1, c2, c3], e31, e12)
+        } else {
+            ([c2, c3, c1], e12, e23)
+        }
+    } else if prefer_first(n12, &e12, n23, &e23) {
+        ([c1, c2, c3], e31, e12)
+    } else {
+        ([c3, c1, c2], e23, e31)
+    }
+}
+
 /// Gram determinant `k1² k2² - (k1.k2)²`.
 #[inline(always)]
 pub(crate) fn gram_det(k1: &RMom, k2: &RMom) -> Dd {
@@ -389,13 +474,37 @@ pub(crate) fn box_solutions(
     let x1 = (a2 - a1 * e.r2) * beta;
     let x2 = (a1 - a2 * e.r1) * beta;
     let k23 = add(k2, k3);
-    let mk33 = mp2(&k23);
-    let me31 = mp_rr(&k23, &e.e1);
-    let me32 = mp_rr(&k23, &e.e2);
-    let me33 = mp_cr(&e.e3, &k23);
-    let me34 = mp_cr(&e.e4, &k23);
-    let inv33 = me33.inv();
-    let a3 = (m3q - m1q - mk33 - x1 * (2. * me31) - x2 * (2. * me32)) * inv33 * 0.5;
+    let n23 = euclidean_norm2(&k23);
+    let n3 = euclidean_norm2(k3);
+    let d4 = add(k1, &k23);
+    let n4 = euclidean_norm2(&d4);
+    let (inv33, me34, a3);
+    if n3 * 1024. < n23 && n3 <= n4 {
+        // Cut 3 minus Cut 2 eliminates the hard leg k2 when k3 is soft.
+        inv33 = mp_cr(&e.e3, k3).inv();
+        me34 = mp_cr(&e.e4, k3);
+        let me31 = mp_rr(k3, &e.e1);
+        let me32 = mp_rr(k3, &e.e2);
+        a3 = (m3q - m2q - mp2(k3) - 2. * mp_rr(k2, k3) - x1 * (2. * me31) - x2 * (2. * me32))
+            * inv33
+            * 0.5;
+    } else if n4 * 1024. < n23 {
+        // Cut 3 minus Cut 4 eliminates the hard leg k1 when d4 = k1 + k2 + k3 is soft.
+        inv33 = mp_cr(&e.e3, &d4).inv();
+        me34 = mp_cr(&e.e4, &d4);
+        let me31 = mp_rr(&d4, &e.e1);
+        let me32 = mp_rr(&d4, &e.e2);
+        a3 = (m3q - m4q - mp2(&d4) + 2. * mp_rr(k1, &d4) - x1 * (2. * me31) - x2 * (2. * me32))
+            * inv33
+            * 0.5;
+    } else {
+        let mk33 = mp2(&k23);
+        let me31 = mp_rr(&k23, &e.e1);
+        let me32 = mp_rr(&k23, &e.e2);
+        inv33 = mp_cr(&e.e3, &k23).inv();
+        me34 = mp_cr(&e.e4, &k23);
+        a3 = (m3q - m1q - mk33 - x1 * (2. * me31) - x2 * (2. * me32)) * inv33 * 0.5;
+    }
     let a4 = -(me34 * inv33);
     let b1 = a3 * (-2. * e.mp12);
     let b2 = a4 * (-2. * e.mp12);
@@ -2848,6 +2957,7 @@ pub(super) fn den(q: &CMom, v: &RMom, m2: C64) -> C64 {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct TriangleRow {
     lane: usize,
+    pivot: [usize; 3],
     e3: CMom,
     e4: CMom,
     amu: CMom,
@@ -3397,7 +3507,6 @@ impl DdStages {
                 return Ok(());
             }
             let p = self.topo.triangles[t];
-            let [c1, c2, c3] = p;
             self.tri_rows.clear();
             // The geometry of the last group (its row, `None`: failed).
             let (mut shared_head, mut shared_row) = (usize::MAX, None::<usize>);
@@ -3419,9 +3528,11 @@ impl DdStages {
                 (shared_head, shared_row) = (self.head[lane], None);
                 let v = &input.shifts[lane * n..(lane + 1) * n];
                 let m = &input.masses_squared[lane * n..(lane + 1) * n];
-                let k0 = sub(&v[c2], &v[c1]);
-                let k2 = sub(&v[c1], &v[c3]);
-                if !check.relative(gram_det(&k2, &k0).abs(), gram_scale(&k2, &k0)) {
+                let (pivot, k2, k0) = triangle_pivot(v, p);
+                let [a1, a2, a3] = pivot;
+                let gd = gram_det(&k2, &k0).abs();
+                let gs = gram_scale(&k2, &k0);
+                if !check.relative(gd, gs) {
                     fail(
                         &mut self.alive,
                         &mut self.lane_status,
@@ -3431,10 +3542,11 @@ impl DdStages {
                     continue;
                 }
                 let e = Basis::from_pair(&k2, &k0, eps);
-                let (y1, y2, param) = triangle_solution(&k2, &k0, &e, m[c1], m[c2], m[c3]);
-                let amu = sub_cr(&combine_real2(y1, &e.e1, y2, &e.e2), &v[c1]);
+                let (y1, y2, param) = triangle_solution(&k2, &k0, &e, m[a1], m[a2], m[a3]);
+                let amu = sub_cr(&combine_real2(y1, &e.e1, y2, &e.e2), &v[a1]);
                 self.tri_rows.push(TriangleRow {
                     lane,
+                    pivot,
                     e3: e.e3,
                     e4: e.e4,
                     amu,
@@ -3488,23 +3600,24 @@ impl DdStages {
                 let inv34 = 1. / row.e34;
                 let vmax4 = 4. * self.bounds[lane].0;
                 let (bound3, bound4) = (vmax4 * taxicab_sum(&row.e3), vmax4 * taxicab_sum(&row.e4));
+                let [a1, a2, a3] = row.pivot;
                 let mut stable = true;
                 for &j in cp {
-                    let pdiff = sub(&v[j], &v[c1]);
+                    let pdiff = sub(&v[j], &v[a1]);
                     let e3p = mp_cr(&row.e3, &pdiff);
                     let e4p = mp_cr(&row.e4, &pdiff);
                     let (d0a, d0b) = (e3p * 2., e4p * 2.);
                     if !check.relative_within(d0a.taxicab(), bound3, || {
-                        difference_scale(&row.e3, &v[j], &v[c1])
+                        difference_scale(&row.e3, &v[j], &v[a1])
                     }) || !check.relative_within(d0b.taxicab(), bound4, || {
-                        difference_scale(&row.e4, &v[j], &v[c1])
+                        difference_scale(&row.e4, &v[j], &v[a1])
                     }) {
                         stable = false;
                         break;
                     }
                     // Only the terms the truncated division reads are formed.
                     let d1 = if nterms > 1 {
-                        mp_cr(&row.amu, &pdiff) * 2. + (vsq[j] - vsq[c1]) - m[j] + m[c1]
+                        mp_cr(&row.amu, &pdiff) * 2. + (vsq[j] - vsq[a1]) - m[j] + m[a1]
                     } else {
                         C64::ZERO
                     };
@@ -3521,8 +3634,8 @@ impl DdStages {
                     let test = euclidean_or(
                         InstabilityTest::TriangleExpansion,
                         &row.e3,
-                        &sub(&v[c1], &v[c3]),
-                        &sub(&v[c2], &v[c1]),
+                        &sub(&v[a1], &v[a3]),
+                        &sub(&v[a2], &v[a1]),
                     );
                     fail(&mut self.alive, &mut self.lane_status, lane, test);
                     continue;
@@ -3711,7 +3824,16 @@ impl DdStages {
                 let mut stable = true;
                 for &j in cp {
                     let pdiff = sub(&v[j], &v[c1]);
-                    let e3k = mp_cr(&e.e3, &pdiff);
+                    // e3 and e4 are orthogonal to k = v[c1] - v[c2], so
+                    // v[j] - v[c2] gives the same dot products without
+                    // hard-minus-hard cancellation when v[j] - v[c2] is soft.
+                    let pdiff2 = sub(&v[j], &v[c2]);
+                    let e_vec = if euclidean_norm2(&pdiff2) * 1024. < euclidean_norm2(&pdiff) {
+                        &pdiff2
+                    } else {
+                        &pdiff
+                    };
+                    let e3k = mp_cr(&e.e3, e_vec);
                     if !check.absolute(e3k.taxicab() * 2.) {
                         stable = false;
                         break;
@@ -3719,16 +3841,20 @@ impl DdStages {
                     // a0 = b0 e2 and a1 = e1 + b1 e2 with real e1, e2.
                     let e2p = mp_rr(&e.e2, &pdiff);
                     let e1k = row.b0 * e2p;
+                    let f = mp2(&pdiff) + (m[c1] - m[j]);
+                    let d1 = if euclidean_norm2(&pdiff) * 1024. < euclidean_norm2(&v[c1]) {
+                        e1k * 2. + f
+                    } else {
+                        (e1k - mp_rr(&v[c1], &pdiff)) * 2. + (vsq[j] - vsq[c1]) + (-m[j] + m[c1])
+                    };
                     uncut[j] = Uncut {
                         e3k,
                         ie3k: e3k.inv(),
-                        e4k: mp_cr(&e.e4, &pdiff),
+                        e4k: mp_cr(&e.e4, e_vec),
                         e1k,
                         e2k: mp_rr(&e.e1, &pdiff) + row.b1 * e2p,
-                        d1: (e1k - mp_rr(&v[c1], &pdiff)) * 2.
-                            + (vsq[j] - vsq[c1])
-                            + (-m[j] + m[c1]),
-                        f: mp2(&pdiff) + (m[c1] - m[j]),
+                        d1,
+                        f,
                     };
                 }
                 if !stable {
@@ -3750,6 +3876,34 @@ impl DdStages {
                         [u.d1, C64::real(2. * u.e2k)],
                         [row.param[0] * d2, d2, row.param[1] * d2, row.param[2] * d2],
                     );
+                }
+                let inv12 = 1. / e.mp12;
+                let mut bub_peak = [C64::ZERO.abs(); 6];
+                let track_bub = self.options.cancellation_rescue && correct_all.is_some();
+                let mut sample_bub = |exp: &[C64]| {
+                    if !x1 {
+                        let jext0 = (rmn + 2) as usize + usize::from(quad);
+                        let jext0x1 = if quad { 5 } else { 2 };
+                        bub_peak[0] = bub_peak[0].max(exp[jext0].abs());
+                        if lin {
+                            bub_peak[1] = bub_peak[1].max((exp[jext0x1] * inv12).abs());
+                        }
+                        if quad {
+                            bub_peak[2] = bub_peak[2].max((exp[6] * (inv12 * inv12)).abs());
+                            bub_peak[3] = bub_peak[3].max(exp[4].abs());
+                        }
+                    } else {
+                        let i2 = inv12 * inv12;
+                        bub_peak[0] = bub_peak[0].max(exp[7].abs());
+                        bub_peak[1] = bub_peak[1].max((exp[9] * inv12).abs());
+                        bub_peak[2] = bub_peak[2].max((exp[11] * i2).abs());
+                        bub_peak[3] = bub_peak[3].max(exp[8].abs());
+                        bub_peak[4] = bub_peak[4].max((exp[10] * inv12).abs());
+                        bub_peak[5] = bub_peak[5].max((exp[12] * (i2 * inv12)).abs());
+                    }
+                };
+                if track_bub {
+                    sample_bub(numexp);
                 }
                 if let Some(all) = correct_all {
                     let e4eff = scale_c(&e.e4, e4s);
@@ -3786,9 +3940,14 @@ impl DdStages {
                             &pair,
                             u.f,
                         );
+                        if track_bub {
+                            sample_bub(numexp);
+                        }
                     }
                 }
-                let inv12 = 1. / e.mp12;
+                if self.options.cancellation_rescue {
+                    self.bub_max[b * lanes + lane] = bub_peak;
+                }
                 let data = &mut self.bub[b * lanes + lane];
                 data.e2 = e.e2;
                 data.e3 = e.e3;
@@ -4062,6 +4221,8 @@ impl DdStages {
                     e34: -mp_rr(&e.e1, &e.e2),
                     ..TadpoleData::default()
                 };
+                let mut tad_peak = [C64::ZERO.abs(); 3];
+                let track_tad = self.options.cancellation_rescue && (any_triangle || any_bubble);
                 for orientation in 0..orientations {
                     let offset = (orientation * rows + r) * width;
                     let numexp = &mut self.calls.out[offset..offset + width];
@@ -4074,15 +4235,20 @@ impl DdStages {
                             stable = false;
                             break;
                         }
+                        let f = mp2(&pdiff) + (m[a] - m[j]);
+                        let d1 = if euclidean_norm2(&pdiff) * 1024. < euclidean_norm2(&v[a]) {
+                            f
+                        } else {
+                            C64::real(2. * mp_rr(&amu, &pdiff) + (vsq[j] - vsq[a])) - m[j] + m[a]
+                        };
                         uncut[j] = Uncut {
                             e3k,
                             ie3k: e3k.inv(),
                             e4k: mp_cr(&ev4, &pdiff),
                             e1k: C64::ZERO,
                             e2k: Dd::ZERO,
-                            d1: C64::real(2. * mp_rr(&amu, &pdiff) + (vsq[j] - vsq[a])) - m[j]
-                                + m[a],
-                            f: mp2(&pdiff) + (m[a] - m[j]),
+                            d1,
+                            f,
                         };
                     }
                     if !stable {
@@ -4092,6 +4258,20 @@ impl DdStages {
                         let u = &uncut[j];
                         let d2 = u.e4k * 2.;
                         divide_t3(numexp, nterms, u.ie3k * 0.5, u.d1, [param * d2, d2]);
+                    }
+                    let scale15 = (2. / e.mp34()).abs();
+                    let mut sample_tad = |exp: &[C64]| {
+                        if !x1 {
+                            tad_peak[0] = tad_peak[0].max(exp[(1 + rmn) as usize].abs());
+                        } else if orientation == 0 {
+                            tad_peak[0] = tad_peak[0].max(exp[2].abs());
+                            tad_peak[1] = tad_peak[1].max(exp[3].abs());
+                        } else {
+                            tad_peak[2] = tad_peak[2].max(exp[3].abs() * scale15);
+                        }
+                    };
+                    if track_tad {
+                        sample_tad(numexp);
                     }
                     if any_triangle {
                         for &(t, [u0, u1]) in tri_parents {
@@ -4106,6 +4286,9 @@ impl DdStages {
                                 tadpole_from_triangle(
                                     numexp, &tri.e3, &tri.e4, &tri.c, &ev3, k0, k1, rmn,
                                 );
+                            }
+                            if track_tad {
+                                sample_tad(numexp);
                             }
                         }
                     }
@@ -4124,6 +4307,9 @@ impl DdStages {
                                     numexp, &bub.e2, &bub.e3, &bub.e4, &kbol, &bub.c, &ev3, u, rmn,
                                 );
                             }
+                            if track_tad {
+                                sample_tad(numexp);
+                            }
                         }
                     }
                     if !x1 {
@@ -4132,6 +4318,9 @@ impl DdStages {
                         data.c0 = numexp[2];
                         data.c14 = numexp[3];
                     } else {
+                        if track_tad {
+                            tad_peak[2] = tad_peak[2].max(data.c14.abs() * scale15);
+                        }
                         data.c15 = (numexp[3] - data.c14) * (2. / e.mp34());
                     }
                 }
@@ -4143,6 +4332,9 @@ impl DdStages {
                         InstabilityTest::TadpoleExpansion,
                     );
                     continue;
+                }
+                if self.options.cancellation_rescue {
+                    self.tad_max[a * lanes + lane] = tad_peak;
                 }
                 self.tad[a * lanes + lane] = data;
             }

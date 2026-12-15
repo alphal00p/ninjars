@@ -1111,3 +1111,294 @@ fn binary64_options() -> FastOptions {
         ..FastOptions::default()
     }
 }
+
+/// A rank-3 triangle with one soft massless external leg (order `delta`) and
+/// two hard legs must remain accurate in binary64 regardless of which slot
+/// carries the soft leg, including when the default ordering omits the soft
+/// edge (`v[2] - v[1] = p_soft`). Checked across all 6 cyclic/reversed
+/// orderings and both massless and massive hard legs against the reference
+/// ordering where the soft leg is already a basis edge.
+#[test]
+fn soft_leg_triangle_pivot_keeps_binary64_accuracy() {
+    // Masters satisfying the equal-mass bubble symmetry B1 = -B0/2, B11 = B0/3
+    // (with distinct C0, B0 values), so the full triangle + bubble reduction is
+    // algebraically invariant under all 6 propagator permutations.
+    struct SymMasters;
+    impl FastMasters for SymMasters {
+        fn evaluate(
+            &mut self,
+            family: FastMaster,
+            _args: &[C64],
+            out: &mut [[C64; 3]],
+            ok: &mut [bool],
+        ) -> crate::Result<()> {
+            let width = family.outputs();
+            for row in 0..ok.len() {
+                ok[row] = true;
+                let base = row * width;
+                match family {
+                    FastMaster::C0 => out[base] = [C64::new(1.3, -0.4), C64::ZERO, C64::ZERO],
+                    FastMaster::BubbleRank2 | FastMaster::BubbleRank3 => {
+                        let b0 = C64::new(0.7, 0.2);
+                        out[base] = [b0, C64::ZERO, C64::ZERO];
+                        out[base + 1] = [b0 * (-0.5), C64::ZERO, C64::ZERO];
+                        out[base + 2] = [b0 / 3., C64::ZERO, C64::ZERO];
+                        if width > 3 {
+                            out[base + 3] = [b0 * (-0.25), C64::ZERO, C64::ZERO];
+                        }
+                    }
+                    _ => {
+                        for k in 0..width {
+                            out[base + k] = [C64::ONE, C64::ZERO, C64::ZERO];
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let p_hard_massless: RMom = [
+        300.,
+        120.,
+        -180.,
+        (300_f64 * 300. - 120. * 120. - 180. * 180.).sqrt(),
+    ];
+    let p_hard_massive: RMom = [310., 110., -165., 200.];
+    let p_soft_dir: RMom = [
+        250.,
+        -90.,
+        140.,
+        (250_f64 * 250. - 90. * 90. - 140. * 140.).sqrt(),
+    ];
+    for &(label, p_hard) in &[("massless", p_hard_massless), ("massive", p_hard_massive)] {
+        for &delta in &[1e-4_f64, 1e-6, 1e-8] {
+            let p_soft: RMom = p_soft_dir.map(|x| x * delta);
+            // Same three propagators D_0, D_1, D_2 in all 6 orders:
+            //   base[1] - base[0] = p_hard
+            //   base[2] - base[1] = p_soft
+            //   base[0] - base[2] = -(p_hard + p_soft)
+            // Permuting `base` leaves N(q) / (D_0 D_1 D_2) identically invariant.
+            let base: [RMom; 3] = [
+                [0.; 4],
+                p_hard,
+                std::array::from_fn(|i| p_hard[i] + p_soft[i]),
+            ];
+            let perms = [
+                [0, 1, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [0, 2, 1],
+                [2, 1, 0],
+                [1, 0, 2],
+            ];
+            let eval_perm = |perm: [usize; 3], cut_stop: usize| -> FastResult {
+                let shifts = [base[perm[0]], base[perm[1]], base[perm[2]]];
+                let masses = [C64::ZERO; 3];
+                let scales = [250_000.];
+                let input = FastInput {
+                    lanes: 1,
+                    shifts: &shifts,
+                    masses_squared: &masses,
+                    scales_squared: &scales,
+                    s_matrix: None,
+                };
+                let mut tensor = unit_tensor(3, 1);
+                let options = FastOptions {
+                    cut_stop,
+                    ..binary64_options()
+                };
+                let mut amp = FastAmplitude::new(3, 3, options).unwrap();
+                let mut results = [FastResult::default()];
+                let mut statuses = [FastStatus::NotEvaluated];
+                amp.evaluate(
+                    &input,
+                    &mut tensor,
+                    &mut SymMasters,
+                    &mut results,
+                    &mut statuses,
+                )
+                .unwrap();
+                assert_eq!(
+                    statuses[0],
+                    FastStatus::Success,
+                    "{label} delta={delta:e} cut_stop={cut_stop} perm={perm:?} failed: {:?}",
+                    super::take_instabilities()
+                );
+                results[0]
+            };
+            // Perm [1, 2, 0] puts v[1]-v[0] = p_soft and v[0]-v[2] = p_hard directly.
+            // Pure triangle (cut_stop = 3) must agree to ~1e-12 across all 6 perms;
+            // full triangle + bubble (cut_stop = 1) is bounded by the O(eps / delta)
+            // rounding of `p_hard + p_soft` in binary64 shifts.
+            let ref_tri = eval_perm([1, 2, 0], 3);
+            let ref_full = (label == "massless").then(|| eval_perm([1, 2, 0], 1));
+            for perm in perms {
+                let got_tri = eval_perm(perm, 3);
+                let rel_tri =
+                    (got_tri.laurent[0] - ref_tri.laurent[0]).abs() / ref_tri.laurent[0].abs().max(1.);
+                assert!(
+                    rel_tri < 1e-11,
+                    "tri {label} delta={delta:e} perm={perm:?}: got={:?} ref={:?} rel={rel_tri:e}",
+                    got_tri.laurent[0],
+                    ref_tri.laurent[0]
+                );
+                if let Some(ref_full) = ref_full {
+                    let got_full = eval_perm(perm, 1);
+                    let rel_full = (got_full.laurent[0] - ref_full.laurent[0]).abs()
+                        / ref_full.laurent[0].abs().max(1.);
+                    assert!(
+                        rel_full < (1e-14 / delta).max(1e-11),
+                        "full {label} delta={delta:e} perm={perm:?}: got={:?} ref={:?} rel={rel_full:e}",
+                        got_full.laurent[0],
+                        ref_full.laurent[0]
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A 1-mass collinear triangle (`p1² = p2² = 0`, `p3² = s_12 << E²`) has
+/// Källén `δ = 1` identically, so `KallenScreen` alone is blind to it. The
+/// normalised basis-Gram ratio (`tri_gram_min`) must flag it for cancellation
+/// rescue once `2^-53 / (8 |det G| / gram_scale)` exceeds `rescue_target`.
+#[test]
+fn collinear_one_mass_triangle_triggers_cancellation_rescue() {
+    let e = 200_f64;
+    let theta = 3e-3_f64; // 8 |det G| / gram_scale = (1 - cos theta)^2 ~ 2e-11 -> 2^-53 / ratio ~ 5e-6
+    let p1: RMom = [e, 0., 0., e];
+    let p2: RMom = [e, e * theta.sin(), 0., e * theta.cos()];
+    let shifts = [[0.; 4], p1, std::array::from_fn(|i| p1[i] + p2[i])];
+    let s12 = super::geometry::mp2(&std::array::from_fn(|i| p1[i] + p2[i]));
+    let s_mat = [0., 0., s12, 0., 0., 0., s12, 0., 0.];
+    let input = FastInput {
+        lanes: 1,
+        shifts: &shifts,
+        masses_squared: &[C64::ZERO; 3],
+        scales_squared: &[250_000.],
+        s_matrix: Some(&s_mat),
+    };
+    let options = FastOptions {
+        cancellation_rescue: true,
+        rescue_target: Some(1e-7),
+        ..FastOptions::default()
+    };
+    let mut tensor = unit_tensor(3, 1);
+    let mut amp = FastAmplitude::new(3, 3, options).unwrap();
+    let mut results = [FastResult::default()];
+    let mut statuses = [FastStatus::NotEvaluated];
+    amp.evaluate(
+        &input,
+        &mut tensor,
+        &mut UnitMasters,
+        &mut results,
+        &mut statuses,
+    )
+    .unwrap();
+    let rescues = super::take_rescues();
+    assert_eq!(
+        rescues.len(),
+        1,
+        "1-mass collinear triangle should trigger cancellation rescue (status={:?})",
+        statuses[0]
+    );
+}
+
+/// Quadruple-cut solutions remain on-shell to ~1e-13 * E² even when the third
+/// (`k3 = v[2] - v[1]`) or fourth (`d4 = v[2] - v[3]`) box leg is soft.
+#[test]
+fn soft_leg_box_solutions_stay_on_shell() {
+    use super::geometry::{Basis, box_solutions};
+    let k1: RMom = [220., 80., -90., 184.119_526_395_219_67];
+    let k2: RMom = [190., -110., 70., 138.202_749_610_852_54];
+    let p_soft_dir: RMom = [150., 40., 120., 80.622_577_482_985_49];
+    let eps = binary64_options().infrared_eps;
+    let e = Basis::from_pair(&k1, &k2, eps);
+    let m = [C64::ZERO; 4];
+    for &delta in &[1e-5_f64, 1e-8] {
+        let p_soft: RMom = p_soft_dir.map(|x| x * delta);
+        // Case 1: k3 = p_soft is soft.
+        // Case 2: d4 = k1 + k2 + k3 = p_soft is soft (so k3 = p_soft - k1 - k2).
+        let k3_d4_soft: RMom = std::array::from_fn(|i| p_soft[i] - k1[i] - k2[i]);
+        for &(case, k3) in &[("k3_soft", p_soft), ("d4_soft", k3_d4_soft)] {
+            let v: [RMom; 4] = [
+                [0.; 4],
+                k2,
+                std::array::from_fn(|i| k2[i] + k3[i]),
+                k1.map(|x| -x),
+            ];
+            let sols = box_solutions(&k1, &k2, &k3, &e, m[0], m[1], m[2], m[3]);
+            let scale = k1.iter().map(|x| x * x).sum::<f64>();
+            for (si, l) in sols.iter().enumerate() {
+                for i in 0..4 {
+                    let lv: CMom = std::array::from_fn(|mu| l[mu] + v[i][mu]);
+                    let res = super::complex::mp_cc(&lv, &lv) - m[i];
+                    assert!(
+                        res.abs() < 1e-11 * scale,
+                        "{case} delta={delta:e} sol {si} cut {i}: |D_i|={:e} (scale={:e})",
+                        res.abs(),
+                        scale
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// An active off-shell bubble with tiny virtuality ratio `η = |k²| / |k|_E²`
+/// (e.g. `k = p_hard + p_soft` at `δ = 1e-6`) must trigger cancellation rescue
+/// via `bub_eta_min` even when the triangle itself is well-conditioned after
+/// pivoting and Källén's `δ` is identically 1.
+#[test]
+fn nearly_lightlike_soft_bubble_triggers_cancellation_rescue() {
+    let p_hard: RMom = [
+        300.,
+        120.,
+        -180.,
+        (300_f64 * 300. - 120. * 120. - 180. * 180.).sqrt(),
+    ];
+    let p_soft_dir: RMom = [
+        250.,
+        -90.,
+        140.,
+        (250_f64 * 250. - 90. * 90. - 140. * 140.).sqrt(),
+    ];
+    let delta = 1e-6_f64;
+    let p_soft: RMom = p_soft_dir.map(|x| x * delta);
+    let p_sum: RMom = std::array::from_fn(|i| -(p_hard[i] + p_soft[i]));
+    let shifts = [[0.; 4], p_sum, p_soft.map(|x| -x)];
+    let s01 = super::geometry::mp2(&p_sum);
+    let s_mat = [0., s01, 0., s01, 0., 0., 0., 0., 0.];
+    let input = FastInput {
+        lanes: 1,
+        shifts: &shifts,
+        masses_squared: &[C64::ZERO; 3],
+        scales_squared: &[250_000.],
+        s_matrix: Some(&s_mat),
+    };
+    let options = FastOptions {
+        cancellation_rescue: true,
+        rescue_target: Some(1e-7),
+        ..FastOptions::default()
+    };
+    let mut tensor = unit_tensor(3, 1);
+    let mut amp = FastAmplitude::new(3, 3, options).unwrap();
+    let mut results = [FastResult::default()];
+    let mut statuses = [FastStatus::NotEvaluated];
+    amp.evaluate(
+        &input,
+        &mut tensor,
+        &mut UnitMasters,
+        &mut results,
+        &mut statuses,
+    )
+    .unwrap();
+    let rescues = super::take_rescues();
+    assert_eq!(
+        rescues.len(),
+        1,
+        "nearly-lightlike soft bubble should trigger cancellation rescue (status={:?})",
+        statuses[0]
+    );
+}

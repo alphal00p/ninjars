@@ -101,7 +101,9 @@ pub(super) struct DdStages {
     pub(super) box_rows: Vec<BoxRow>,
     pub(super) tri: Vec<TriangleData>,
     pub(super) bub: Vec<BubbleData>,
+    pub(super) bub_max: Vec<[Dd; 6]>,
     pub(super) tad: Vec<TadpoleData>,
+    pub(super) tad_max: Vec<[Dd; 3]>,
     pub(super) calls: Calls,
     pub(super) tri_rows: Vec<TriangleRow>,
     pub(super) bub_rows: Vec<BubbleRow>,
@@ -130,7 +132,9 @@ impl DdStages {
             box_rows: Vec::new(),
             tri: Vec::new(),
             bub: Vec::new(),
+            bub_max: Vec::new(),
             tad: Vec::new(),
+            tad_max: Vec::new(),
             calls: Calls::default(),
             tri_rows: Vec::new(),
             bub_rows: Vec::new(),
@@ -237,8 +241,13 @@ impl DdStages {
         self.bub.clear();
         self.bub
             .resize(self.topo.bubbles.len() * lanes, BubbleData::default());
+        self.bub_max.clear();
+        self.bub_max
+            .resize(self.topo.bubbles.len() * lanes, [Dd::ZERO; 6]);
         self.tad.clear();
         self.tad.resize(n * lanes, TadpoleData::default());
+        self.tad_max.clear();
+        self.tad_max.resize(n * lanes, [Dd::ZERO; 3]);
     }
 }
 
